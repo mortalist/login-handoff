@@ -146,7 +146,7 @@ class Flow:
             return self.site["account"]
         if "account" not in self.cache:
             self.cache["account"] = await self.d.approver.ask_text(
-                f"🆔 {self.origin}\n로그인 아이디(이메일)를 답장으로 보내 주세요.")
+                f"🆔 {self.origin}\n로그인 아이디(이메일)를 답장으로 보내 주세요.", label=f"{urlsplit(self.origin).netloc} 아이디")
         return self.cache["account"]
 
     async def secret(self):
@@ -157,7 +157,7 @@ class Flow:
         if not self.d.cfg.get("telegram_secret_input", True):
             await self.d.approver.send("🔑 저장된 비밀번호가 없고 Telegram 입력이 꺼져 있어 중단합니다.")
             return None
-        return await self.d.approver.ask_text(f"🔑 {self.origin}\n비밀번호를 답장으로 보내 주세요.")
+        return await self.d.approver.ask_text(f"🔑 {self.origin}\n비밀번호를 답장으로 보내 주세요.", label=f"{urlsplit(self.origin).netloc} 비밀번호")
 
     async def origin_ok(self, page):
         """Before anything is typed or submitted: is the tab still on the approved origin?

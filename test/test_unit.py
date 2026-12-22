@@ -123,6 +123,25 @@ class TelegramChat(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fut.result(), "s3cret")
         self.assertNotIn("삭제함", self.sent())
 
+    async def ask(self, reply, timeout=5):
+        self.t.send = mock.AsyncMock(return_value=42)
+        task = daemon.asyncio.create_task(self.t.ask_text("비밀번호?", label="example.com 비밀번호", timeout=timeout))
+        await daemon.asyncio.sleep(0)
+        if reply:
+            await self.t._handle(self.msg(reply), None)
+        res = await task
+        gone = [c.kwargs["message_id"] for c in self.t._call.call_args_list if c.args[1] == "deleteMessage"]
+        return res, gone
+
+    async def test_question_is_removed_after_the_answer(self):
+        self.assertEqual(await self.ask("s3cret"), ("s3cret", [7, 42]))
+        self.assertIn("example.com 비밀번호 입력을 받았습니다", self.sent())
+
+    async def test_question_is_removed_after_cancel_and_timeout(self):
+        self.assertEqual(await self.ask("/cancel"), (None, [7, 42]))
+        self.t._call.reset_mock()
+        self.assertEqual(await self.ask(None, timeout=0.01), (None, [42]))
+
     async def test_sticker_keeps_waiting(self):
         fut = self.t.waiting_text = daemon.asyncio.get_running_loop().create_future()
         await self.t._handle(self.msg(None), None)

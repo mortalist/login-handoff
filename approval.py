@@ -28,15 +28,21 @@ class Telegram:
         self.on_command = on_command  # async (kind, url) -> None
         self.offset = 0
         self.waiting_text = None  # Future[str|None] while ask_text() waits
+        self.waiting_label = ""
+
+    async def _api(self, client, method, **body):
+        """POST one Bot API method; returns (HTTP status, result). Never raises with the URL (= token) in it."""
+        try:
+            r = await client.post(f"{self.api}/{method}", json=body)
+            return r.status_code, r.json().get("result")
+        except (httpx.HTTPError, ValueError):
+            return 0, None
 
     async def _call(self, client, method, **body):
-        """POST one Bot API method; returns the HTTP status. Never raises with the URL (= token) in it."""
-        try:
-            return (await client.post(f"{self.api}/{method}", json=body)).status_code
-        except httpx.HTTPError:
-            return 0
+        return (await self._api(client, method, **body))[0]
 
     async def send(self, text, buttons=None, force_reply=False):
+        """Returns the id of the sent message."""
         body = {"chat_id": self.chat_id, "text": text}
         if buttons:
             body["reply_markup"] = {"inline_keyboard": [buttons]}
@@ -45,9 +51,9 @@ class Telegram:
         code = 0
         async with httpx.AsyncClient(timeout=20) as c:
             for attempt in range(4):  # network blips, 429, 5xx
-                code = await self._call(c, "sendMessage", **body)
+                code, sent = await self._api(c, "sendMessage", **body)
                 if code == 200:
-                    return
+                    return sent["message_id"]
                 if code in (400, 401, 403, 404):
                     break
                 await asyncio.sleep(2 * (attempt + 1))
@@ -83,18 +89,24 @@ class Telegram:
         finally:
             self.pending.pop(nonce, None)
 
-    async def ask_text(self, text, timeout=300):
-        """Ask the user to type a value (ID / password / OTP). Returns None on timeout or /cancel."""
+    async def ask_text(self, text, label, timeout=300):
+        """Ask the user to type a value (ID / password / OTP). Returns None on timeout or /cancel.
+        label ("example.com 비밀번호") names it in the confirmation, because the question itself is
+        removed from the chat once it is answered or expired."""
         fut = asyncio.get_running_loop().create_future()
-        self.waiting_text = fut
-        await self.send(text + "\n(답장하면 읽자마자 메시지를 삭제합니다 · 취소: /cancel)", force_reply=True)
+        self.waiting_text, self.waiting_label = fut, label
+        question = None
         try:
+            question = await self.send(text + "\n(답장하면 읽자마자 메시지를 삭제합니다 · 취소: /cancel)", force_reply=True)
             return await asyncio.wait_for(fut, timeout)
         except asyncio.TimeoutError:
-            await self.send("⏱ 시간 초과 — 취소했습니다.")
+            await self.send(f"⏱ 시간 초과 — {label} 입력을 취소했습니다.")
             return None
         finally:
             self.waiting_text = None
+            if question:  # best effort; it holds no secret
+                async with httpx.AsyncClient(timeout=20) as c:
+                    await self._call(c, "deleteMessage", chat_id=self.chat_id, message_id=question)
 
     async def poll_forever(self):
         async with httpx.AsyncClient(timeout=40) as c:
@@ -138,10 +150,10 @@ class Telegram:
                 if not text.strip():  # sticker, photo …: keep waiting
                     await self._reply(c, m["message_id"], "글자로 된 답장만 받을 수 있습니다. 다시 보내 주세요.")
                     return
-                cancelled = text.strip() == "/cancel"
+                cancelled, label = text.strip() == "/cancel", self.waiting_label
                 self.waiting_text.set_result(None if cancelled else text)
                 deleted = await self._delete(c, m["message_id"])
-                note = "⛔ 입력을 취소했습니다." if cancelled else "✅ 입력을 받았습니다. 이어서 진행합니다."
+                note = f"⛔ {label} 입력을 취소했습니다." if cancelled else f"✅ {label} 입력을 받았습니다. 이어서 진행합니다."
                 if deleted and not cancelled:
                     note += " (보낸 메시지는 삭제함)"
                 await self._call(c, "sendMessage", chat_id=self.chat_id, text=note)
@@ -166,6 +178,6 @@ class AutoApproveLocalhost:
         print("[approval/test] auto-approved (first option):", text)
         return options[0][1] if options else True
 
-    async def ask_text(self, text, timeout=0):
+    async def ask_text(self, text, label, timeout=0):
         print("[approval/test] text input not available:", text)
         return None
