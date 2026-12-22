@@ -22,6 +22,7 @@ Claude ◀──{"status":"ok"}──────┘  same tab, logged in
 
 - **Login**, including two-step forms (ID → Next → password) and simple sign-up forms with a "confirm password" field. The approval message says which one it is.
 - **Consent checkboxes** (`--consent`). You pick *required only*, *all* or *deny*, and see the label of every element it may click.
+- **Confirmations**. The bot replies when it takes your button press or typed answer (without repeating it), removes its own question from the chat, and reports how the request ended.
 - **Origin guard**. If the tab moves to another site (SSO, redirect), nothing is typed until you approve the new origin.
 - **Validated LLM output**. Ordinary forms are found by rules. For unusual ones a local Qwen3-8B sees element metadata (labels, names, button text), never values, and answers with indexes. Code then checks them: a password only goes into `type=password`, and consent clicks only go to consent-looking elements.
 - **Wall-detection hook** (optional). Tells Claude Code that the tool exists when a page looks like a login or consent wall.

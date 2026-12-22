@@ -1,5 +1,7 @@
 """python -m unittest discover test   (no network, no browser, no Keychain)"""
+import asyncio
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -52,45 +54,203 @@ class Urls(unittest.TestCase):
 
 
 class TelegramChat(unittest.IsolatedAsyncioTestCase):
+    """Fakes the Bot API below _api, so send/_reply/_delete are the real ones."""
+
     def setUp(self):
         with mock.patch.object(approval, "bot_token", return_value="T"):
             self.t = approval.Telegram(1, mock.AsyncMock())
-        self.t._call = mock.AsyncMock(return_value=200)
-        self.t.send = mock.AsyncMock()
+        self.calls, self.broken, self.delay, self.next_id = [], set(), 0, 100
+        self.t._api = self.api
+        real_sleep = asyncio.sleep
+        p = mock.patch.object(approval.asyncio, "sleep", lambda s: real_sleep(0))
+        p.start()
+        self.addCleanup(p.stop)
+        self.sleep = real_sleep
 
-    def msg(self, text, chat=1):
-        return {"message": {"chat": {"id": chat}, "message_id": 7, "text": text}}
+    async def asyncTearDown(self):
+        await self.t.http.aclose()
 
-    def methods(self):
-        return [c.args[1] for c in self.t._call.call_args_list]
+    async def api(self, method, **body):
+        await self.sleep(self.delay)
+        self.calls.append((method, body))
+        if method in self.broken:
+            return 400, None
+        self.next_id += 1
+        return 200, {"message_id": self.next_id}
 
-    async def test_reply_is_returned_and_deleted(self):
-        fut = self.t.waiting_text = daemon.asyncio.get_running_loop().create_future()
-        await self.t._handle(self.msg("s3cret"), None)
-        self.assertEqual(fut.result(), "s3cret")
-        self.assertIn("deleteMessage", self.methods())
+    async def settle(self):
+        while self.t.background:
+            await asyncio.gather(*self.t.background)
+            await self.sleep(0)  # let finished tasks leave the set
+
+    async def until(self, cond):
+        for _ in range(500):
+            if cond():
+                return
+            await self.sleep(0.001)
+        self.fail("condition not reached")
+
+    def msg(self, text, chat=1, mid=1000):
+        self.t._handle({"message": {"chat": {"id": chat}, "message_id": mid, "text": text}})
+
+    def press(self, data):
+        self.t._handle({"callback_query": {"id": "q", "from": {"id": 1}, "data": data, "message": {"message_id": 5}}})
+
+    def texts(self):
+        return [b["text"] for m, b in self.calls if m == "sendMessage"]
+
+    def deleted(self):
+        return [b["message_id"] for m, b in self.calls if m == "deleteMessage"]
+
+    async def ask_text(self, reply, label="example.com 비밀번호", timeout=5):
+        task = asyncio.create_task(self.t.ask_text("질문?", label=label, timeout=timeout))
+        await self.until(lambda: self.t.waiting_text or task.done())
+        question = self.t.question_id
+        if reply is not None:
+            self.msg(reply)
+        res = await task
+        return res, question
+
+    async def test_button_press_is_confirmed(self):
+        for i, (label, value) in enumerate([("승인", True), ("거부", False)]):
+            self.calls.clear()
+            task = asyncio.create_task(self.t.ask("로그인?"))
+            await self.until(lambda: self.calls)
+            self.press(f"{i}:{next(iter(self.t.pending))}")
+            self.assertEqual(await task, value)
+            self.assertIn(f"[{label}] 확인", self.texts()[-1])
+            self.assertIn("editMessageReplyMarkup", [m for m, _ in self.calls])
+
+    async def test_expired_button_is_not_confirmed_as_approved(self):
+        self.press("0:gone")
+        await self.settle()
+        self.assertIn("만료", self.texts()[-1])
+        self.assertNotIn("✅", self.texts()[-1])
+
+    async def test_answer_is_confirmed_and_chat_cleaned(self):
+        res, question = await self.ask_text("s3cret")
+        await self.settle()
+        self.assertEqual(res, "s3cret")
+        self.assertCountEqual(self.deleted(), [question, 1000])
+        self.assertIn("example.com 비밀번호 입력을 받았습니다", self.texts()[-1])
+        self.assertNotIn("s3cret", str(self.calls))
+
+    async def test_question_is_removed_after_cancel_and_timeout(self):
+        for reply, timeout in (("/cancel", 5), (None, 0.01)):
+            self.calls.clear()
+            res, question = await self.ask_text(reply, timeout=timeout)
+            await self.settle()
+            self.assertIsNone(res)
+            self.assertIn(question, self.deleted())
+
+    async def test_confirmation_comes_before_the_next_question(self):
+        self.delay = 0.01
+        task = asyncio.create_task(self.t.ask("승인?"))
+        await self.until(lambda: self.calls)
+
+        async def flow():
+            await task
+            await self.t.ask_text("아이디?", label="아이디")
+            await self.t.ask_text("비밀번호?", label="비밀번호")
+        run = asyncio.create_task(flow())
+        self.press(f"0:{next(iter(self.t.pending))}")
+        await self.until(lambda: self.t.waiting_text)
+        first = self.t.waiting_text
+        self.msg("me", mid=1000)
+        await self.until(lambda: self.t.waiting_text not in (None, first))
+        self.msg("pw", mid=1001)
+        await run
+        order = [t[:6] for t in self.texts()]
+        self.assertEqual(order, ["승인?", "✅ [승인]", "아이디?\n(", "✅ 아이디 ", "비밀번호?\n", "✅ 비밀번호"])
+
+    async def test_message_older_than_the_question_is_not_the_answer(self):
+        task = asyncio.create_task(self.t.ask_text("비밀번호?", label="비밀번호"))
+        await self.until(lambda: self.t.waiting_text)
+        self.msg("typed too early", mid=self.t.question_id - 1)
+        self.assertFalse(self.t.waiting_text.done())
+        self.msg("s3cret")
+        self.assertEqual(await task, "s3cret")
+        await self.settle()
+        self.assertEqual(len(self.deleted()), 3)
+
+    async def test_telegram_outage_after_the_answer_does_not_lose_it(self):
+        task = asyncio.create_task(self.t.ask_text("질문?", label="비밀번호"))
+        await self.until(lambda: self.t.waiting_text)
+        self.broken = {"deleteMessage", "sendMessage"}
+        self.msg("s3cret")
+        with mock.patch("sys.stderr"):
+            self.assertEqual(await task, "s3cret")
+            await self.settle()
+
+    async def test_slow_confirmation_does_not_block_and_still_deletes(self):
+        done = []
+
+        async def slow():
+            await self.sleep(0.05)
+            done.append(1)
+        await self.t._first(slow(), patience=0.001)
+        self.assertEqual(done, [])
+        await self.settle()
+        self.assertEqual(done, [1])
+
+    async def test_failed_delete_is_reported_and_not_claimed(self):
+        self.broken = {"deleteMessage"}
+        await self.ask_text("s3cret")
+        await self.settle()
+        self.assertIn("지우지 못했습니다", " ".join(self.texts()))
+        self.assertNotIn("삭제함", " ".join(self.texts()))
 
     async def test_late_reply_is_deleted(self):
-        await self.t._handle(self.msg("late-s3cret"), None)
-        self.assertIn("deleteMessage", self.methods())
-        self.assertNotIn("late-s3cret", str(self.t.send.call_args_list))
+        self.msg("late-s3cret")
+        await self.settle()
+        self.assertEqual(self.deleted(), [1000])
+        self.assertNotIn("late-s3cret", str(self.calls))
 
-    async def test_failed_delete_is_reported(self):
-        self.t._call.return_value = 400
-        with mock.patch.object(approval.asyncio, "sleep", mock.AsyncMock()):
-            await self.t._handle(self.msg("late-s3cret"), None)
-        self.assertIn("지우지 못했습니다", str(self.t.send.call_args_list))
+    async def test_sticker_keeps_waiting(self):
+        task = asyncio.create_task(self.t.ask_text("질문?", label="비밀번호"))
+        await self.until(lambda: self.t.waiting_text)
+        self.msg(None)
+        self.assertFalse(self.t.waiting_text.done())
+        self.msg("ok")
+        self.assertEqual(await task, "ok")
 
-    async def test_failed_delete_does_not_claim_success(self):
-        self.t._call.return_value = 400
-        with mock.patch.object(approval.asyncio, "sleep", mock.AsyncMock()):
-            await self.t._handle(self.msg("late-s3cret"), None)
-        self.assertNotIn("메시지를 지웠습니다", str(self.t.send.call_args_list))
+    async def test_failed_question_leaves_nothing_pending(self):
+        self.broken = {"sendMessage"}
+        with self.assertRaises(RuntimeError):
+            await self.t.ask("승인?")
+        with self.assertRaises(RuntimeError):
+            await self.t.ask_text("질문?", label="비밀번호")
+        self.assertEqual((self.t.pending, self.t.waiting_text), ({}, None))
 
     async def test_strangers_are_ignored(self):
-        await self.t._handle(self.msg("/login https://example.com", chat=2), None)
+        self.msg("/login https://example.com", chat=2)
+        await self.settle()
         self.t.on_command.assert_not_called()
-        self.assertEqual(self.methods(), [])
+        self.assertEqual(self.calls, [])
+
+
+class Report(unittest.IsolatedAsyncioTestCase):
+    async def test_outcome_is_reported_once(self):
+        d = mock.Mock(approver=mock.Mock(send=mock.AsyncMock()))
+        for step, status, sent in (("verify(rules)", "ok", True), ("verify(rules)", "failed", True),
+                                   ("approval", "denied", False), ("fallback", "manual_needed", False)):
+            d.approver.send.reset_mock()
+            await daemon.Daemon._report(d, "https://example.com", "login", {"status": status, "step": step, "detail": "x"})
+            self.assertEqual(d.approver.send.called, sent, step)
+
+    async def test_caller_gets_the_result_while_telegram_hangs(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(daemon, "LOG", Path(tmp, "log.txt")):
+            args = mock.Mock(test_browser=True, telegram=False)
+            d = daemon.Daemon(args)
+            d._run = mock.AsyncMock(return_value={"status": "ok", "step": "verify(rules)", "detail": "logged in"})
+            hang = asyncio.Event()
+            d.approver.send = mock.AsyncMock(side_effect=hang.wait)
+            res = await asyncio.wait_for(d.handle("http://127.0.0.1/login", "claude"), 1)
+            self.assertEqual(res["status"], "ok")
+            await asyncio.sleep(0)
+            d.approver.send.assert_called_once()
+            hang.set()
+            await asyncio.gather(*d.reports)
 
 
 if __name__ == "__main__":
