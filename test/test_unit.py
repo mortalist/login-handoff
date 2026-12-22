@@ -2,6 +2,7 @@
 import asyncio
 import json
 import os
+import plistlib
 import subprocess
 import sys
 import tempfile
@@ -12,6 +13,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import approval  # noqa: E402
 import daemon  # noqa: E402
+import installer  # noqa: E402
 import locate  # noqa: E402
 import mano  # noqa: E402
 
@@ -316,6 +318,69 @@ class ManoClick(unittest.TestCase):
 
     def test_locked_screen_runs_nothing(self):
         self.assertEqual(self.click(0, locked=True), (False, ""))
+
+
+class Installer(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        home = self.home = Path(tmp.name)
+        state = self.state = home / ".login-handoff"
+        for p in (mock.patch.multiple(installer, STATE=state, CONFIG=state / "config.json", BIN=state / "bin/helper",
+                                      AGENTS=home / "agents", SKILL=home / "skills/SKILL.md", build_helper=mock.Mock()),
+                  mock.patch("builtins.print")):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def backups(self):
+        return list(self.state.glob("SKILL.*.md"))
+
+    def test_rerun_updates_the_skill_without_a_backup(self):
+        installer.write_files()
+        with mock.patch.object(installer, "render", return_value="new version"):
+            installer.install_skill()
+        self.assertEqual(installer.SKILL.read_text(), "new version")
+        self.assertEqual(self.backups(), [])
+
+    def test_a_skill_file_we_did_not_write_is_backed_up(self):
+        installer.write_files()
+        installer.SKILL.write_text("my edits")
+        installer.install_skill()
+        self.assertIn("/login-handoff", installer.SKILL.read_text())
+        self.assertEqual([b.read_text() for b in self.backups()], ["my edits"])
+
+    def test_rerun_keeps_config_and_plist_environment(self):
+        installer.write_files()
+        self.assertEqual(installer.CONFIG.stat().st_mode & 0o777, 0o600)
+        installer.CONFIG.write_text('{"telegram_chat_id": 5}')
+        plist = installer.AGENTS / f"{installer.DAEMON}.plist"
+        old = plistlib.loads(plist.read_bytes())
+        plist.write_bytes(plistlib.dumps({**old, "EnvironmentVariables": {"HF_HOME": "/x"}, "ProgramArguments": ["old"]}))
+        installer.write_files()
+        self.assertEqual(installer.CONFIG.read_text(), '{"telegram_chat_id": 5}')
+        self.assertEqual(plistlib.loads(plist.read_bytes()), {**old, "EnvironmentVariables": {"HF_HOME": "/x"}})
+
+    def test_only_a_private_chat_with_the_exact_code_is_accepted(self):
+        def msg(text, id, type="private"):
+            return {"update_id": id, "message": {"text": text, "chat": {"id": id, "type": type}}}
+        noise = [msg("/start", 1), msg("abcd1234x", 2), msg("abcd1234", 3, "group"), {"update_id": 4, "callback_query": {}}]
+        self.assertIsNone(installer.chat_with_code(noise, "abcd1234"))
+        self.assertEqual(installer.chat_with_code(noise + [msg(" abcd1234 ", 7)], "abcd1234"), 7)
+
+    def test_chat_id_is_saved_and_other_settings_kept(self):
+        installer.write_files()
+        installer.write_private(installer.CONFIG, json.dumps({"telegram_chat_id": installer.PLACEHOLDER_CHAT, "auto_allow": False}))
+        update = [{"update_id": 9, "message": {"text": "c0de", "chat": {"id": 42, "type": "private"}}}]
+        with mock.patch.object(installer, "bot_api", return_value=(200, update)) as api, \
+                mock.patch.object(installer, "loaded", return_value=False), \
+                mock.patch.object(installer.secrets, "token_hex", return_value="c0de"):
+            installer.setup_chat_id("T", "bot")
+            self.assertEqual(json.loads(installer.CONFIG.read_text()), {"telegram_chat_id": 42, "auto_allow": False})
+            self.assertEqual(installer.CONFIG.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(api.call_args.kwargs["offset"], 10)
+            api.reset_mock()
+            installer.setup_chat_id("T", "bot")  # already set: must not poll again
+            api.assert_not_called()
 
 
 class Report(unittest.IsolatedAsyncioTestCase):
