@@ -146,7 +146,7 @@ class Flow:
             return self.site["account"]
         if "account" not in self.cache:
             self.cache["account"] = await self.d.approver.ask_text(
-                f"🆔 {self.origin}\n로그인 아이디(이메일)를 답장으로 보내 주세요.", label=f"{urlsplit(self.origin).netloc} 아이디")
+                f"🆔 {self.origin}\nReply with your login ID or email.", label=f"login ID for {urlsplit(self.origin).netloc}")
         return self.cache["account"]
 
     async def secret(self):
@@ -155,9 +155,9 @@ class Flow:
         if self.site:
             return fill.keychain_password(self.site["keychain_server"], self.site["account"])
         if not self.d.cfg.get("telegram_secret_input", True):
-            await self.d.approver.send("🔑 저장된 비밀번호가 없고 Telegram 입력이 꺼져 있어 중단합니다.")
+            await self.d.approver.send("🔑 Stopped: no saved password, and typing it on Telegram is turned off.")
             return None
-        return await self.d.approver.ask_text(f"🔑 {self.origin}\n비밀번호를 답장으로 보내 주세요.", label=f"{urlsplit(self.origin).netloc} 비밀번호")
+        return await self.d.approver.ask_text(f"🔑 {self.origin}\nReply with your password.", label=f"password for {urlsplit(self.origin).netloc}")
 
     async def origin_ok(self, page):
         """Before anything is typed or submitted: is the tab still on the approved origin?
@@ -166,8 +166,8 @@ class Flow:
         if now == self.origin:
             return True
         ok = await self.d.approver.ask(
-            f"↪️ 로그인 탭이 다른 사이트로 이동했습니다.\n승인한 사이트: {self.origin}\n지금 사이트: {now}\n"
-            "이 사이트에 계속 입력할까요?", options=[("중단", False), ("이 사이트로 계속", True)])
+            f"↪️ The login tab moved to another site.\nApproved site: {self.origin}\nCurrent site: {now}\n"
+            "Continue on the current site?", options=[("Stop", False), ("Continue here", True)])
         log(step="origin_change", status="approved" if ok else "stopped", detail=f"{self.origin} -> {now}")
         if ok:
             self.set_origin(now)
@@ -195,7 +195,7 @@ class Daemon:
 
     async def on_telegram_login(self, kind, url):
         if not is_web_url(url):
-            await self.approver.send("사용법: /login https://… 또는 /consent https://…")
+            await self.approver.send("Usage: /login https://… or /consent https://…")
             return
         await self.handle(url, source="telegram", kind=kind)  # reports the result itself
 
@@ -218,7 +218,7 @@ class Daemon:
 
     async def ensure_attached(self):
         """Keep ONE CDP connection to the user's Chrome. Chrome 158 shows an allow dialog for every
-        new connection; Mano-P presses 허용 and the user gets a Telegram notice."""
+        new connection; Mano-P presses Allow and the user gets a Telegram notice."""
         if self.browser and self.browser.is_connected():
             return self.ctx
         if self.args.test_browser:
@@ -248,20 +248,20 @@ class Daemon:
             raise RuntimeError("Chrome has no browser context")
         self.browser, self.ctx = browser, browser.contexts[0]
         log(step="attach", status="ok")
-        await self.approver.send("✅ Chrome 연결됨 — 이제 원격으로 로그인 요청을 처리할 수 있습니다.")
+        await self.approver.send("✅ Connected to Chrome. Ready for login requests.")
         return self.ctx
 
     async def _press_allow(self, conn):
-        """Mano-P presses [허용] on Chrome's dialog without asking: the dialog comes from our
+        """Mano-P presses Allow on Chrome's dialog without asking: the dialog comes from our
         own connection attempt. The user is only told about it. Needs mano-cua and "auto_allow"."""
         if not (self.cfg.get("auto_allow", True) and mano_fallback.available()):
-            await self.approver.send("🔌 Chrome에 '원격 디버깅 허용' 창이 떠 있습니다. [허용]을 눌러 주세요 (4분 대기).")
+            await self.approver.send("🔌 Chrome is asking to allow remote debugging. Please press Allow within 4 minutes.")
             return
         if mano_fallback.screen_locked():
-            await self.approver.send("🔒 맥 화면이 잠겨 있어 Mano-P가 [허용]을 누를 수 없습니다. "
-                                     "잠금 해제 후 Chrome에서 직접 눌러 주세요 (4분 대기).")
+            await self.approver.send("🔒 The Mac is locked, so Mano-P can't press Allow in Chrome. "
+                                     "Please unlock it and press Allow within 4 minutes.")
             return
-        await self.approver.send("🖱 Chrome '원격 디버깅 허용' 창 — Mano-P가 [허용]을 누르는 중…")
+        await self.approver.send("🖱 Chrome is asking to allow remote debugging. Mano-P is pressing Allow…")
         for _ in range(2):
             click = asyncio.create_task(mano_fallback.click_chrome_allow())
             click.add_done_callback(lambda t: t.cancelled() or t.exception())  # keep errors quiet
@@ -269,7 +269,7 @@ class Daemon:
             done, _ = await asyncio.wait({conn}, timeout=5)
             if done:
                 return
-        await self.approver.send("Mano-P 실패 — Chrome에서 직접 [허용]을 눌러 주세요 (4분 대기).")
+        await self.approver.send("⚠️ Mano-P couldn't press Allow. Please press it in Chrome within 4 minutes.")
 
     async def keepalive(self):
         """Connect at startup and re-check every 5 minutes, so the allow dialog shows up while the
@@ -294,7 +294,7 @@ class Daemon:
             except Exception as e:
                 log(step="attach", status="failed", detail=f"{type(e).__name__}: {e}"[:120])
                 if not warned:
-                    await self.approver.send("⚠️ Chrome 연결 실패 — Chrome을 다시 시작하거나 로그인 요청이 오면 그때 다시 시도합니다.")
+                    await self.approver.send("⚠️ Couldn't connect to Chrome. I'll try again when Chrome restarts or a login request comes in.")
                     warned = True
 
     async def _page_for(self, url):
@@ -339,11 +339,11 @@ class Daemon:
         """Tell the user how it ended, whoever asked. Silent when Telegram already said so."""
         if res["step"] in ("approval", "telegram_input", "fallback"):
             return
-        what = "동의 처리" if kind == "consent" else "로그인"
-        head = {"ok": f"✅ {what} 완료", "manual_needed": "🙋 직접 처리가 필요합니다",
-                "denied": f"⛔ {what} 중단"}.get(res["status"], f"❌ {what} 실패")
+        what = "Consent" if kind == "consent" else "Login"
+        head = {"ok": f"✅ {what} complete", "manual_needed": "🙋 This step needs you",
+                "denied": f"⛔ {what} stopped"}.get(res["status"], f"❌ {what} failed")
         try:
-            await self.approver.send(f"{head}\n사이트: {origin}\n결과: {res['detail']}")
+            await self.approver.send(f"{head}\nSite: {origin}\nResult: {res['detail']}")
         except Exception as e:  # the result still goes back to the caller
             log(step="report", status="failed", detail=type(e).__name__)
 
@@ -362,9 +362,9 @@ class Daemon:
         if fail:
             return fail
         flow = Flow(self, origin)
-        alias = flow.site.get("alias", flow.site["account"]) if flow.site else "저장된 계정 없음 (자동완성 또는 텔레그램 입력)"
-        title = "📝 회원가입 승인 요청" if await fill.is_signup(page) else "🔐 로그인 승인 요청"
-        if not await self.approver.ask(f"{title}\n사이트: {origin}\n계정: {alias}\n요청자: {source}"):
+        alias = flow.site.get("alias", flow.site["account"]) if flow.site else "none saved (Chrome autofill, or you type it here)"
+        title = "📝 Approve sign-up?" if await fill.is_signup(page) else "🔐 Approve login?"
+        if not await self.approver.ask(f"{title}\nSite: {origin}\nAccount: {alias}\nRequested by: {source}"):
             return {"status": "denied", "step": "approval", "detail": "user denied or timeout"}
         autofill_tried = False
         for step in range(4):
@@ -413,7 +413,7 @@ class Daemon:
         return {"status": "failed", "step": "locate", "detail": "no password field after 4 steps"}
 
     async def _run_consent(self, url, origin, source):
-        """Terms/privacy checkboxes. User picks 필수만 / 전체 / 거부 on Telegram."""
+        """Terms/privacy checkboxes. User picks required only / all / deny on Telegram."""
         page, fail = await self._page_for(url)
         if fail:
             return fail
@@ -422,17 +422,17 @@ class Daemon:
             plan = await locate.locate_consent(page, self.llm.base, self.llm.model)
         except Exception as e:
             log(origin=origin, step="consent_locate", status="llm_failed", detail=f"{type(e).__name__}: {e}"[:120])
-            return await self._manual("동의 항목을 찾지 못함")
-        lines = [f"📋 동의 요청\n사이트: {origin}\n요청자: {source}", "", "필수:"]
-        lines += [f" • {plan['labels'][i]}" for i in plan["required"]] or [" • (전체 동의 버튼만 있음)"]
+            return await self._manual("no consent checkboxes found")
+        lines = [f"📋 Agree to these terms?\nSite: {origin}\nRequested by: {source}", "", "Required:"]
+        lines += [f" • {plan['labels'][i]}" for i in plan["required"]] or [" • (only an \"agree to all\" option was found)"]
         if plan["optional"]:
-            lines += ["선택:"] + [f" • {plan['labels'][i]}" for i in plan["optional"]]
+            lines += ["Optional:"] + [f" • {plan['labels'][i]}" for i in plan["optional"]]
         if plan["all"] is not None:
-            lines += [f"전체 동의 항목: {plan['labels'][plan['all']]}"]
-        lines += [f"마지막에 누를 버튼: {plan['labels'][plan['submit']]}" if plan["submit"] is not None
-                  else "마지막에 누를 버튼: 없음 (체크만 함)"]
+            lines += [f"Agree-to-all option: {plan['labels'][plan['all']]}"]
+        lines += [f"Button pressed at the end: {plan['labels'][plan['submit']]}" if plan["submit"] is not None
+                  else "Button pressed at the end: none (checkboxes only)"]
         choice = await self.approver.ask("\n".join(lines), options=[
-            ("필수만 동의", "required"), ("전체 동의", "all"), ("거부", False)])
+            ("Required only", "required"), ("Agree to all", "all"), ("Deny", False)])
         if not choice:
             return {"status": "denied", "step": "approval", "detail": "user denied or timeout"}
         if origin_of(page.url) != origin:  # the tab moved while we waited for the answer
@@ -496,7 +496,7 @@ class Daemon:
             return await self._manual(f"Mano-P path error: {type(e).__name__}")
 
     async def _manual(self, why):
-        await self.approver.send(f"🙋 수동 로그인 필요: {why}")
+        await self.approver.send(f"🙋 This step needs you: {why}")
         return {"status": "manual_needed", "step": "fallback", "detail": why}
 
     # ---------- servers ----------
