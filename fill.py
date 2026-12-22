@@ -7,8 +7,6 @@ OTP_JS = r"""() => [...document.querySelectorAll('input')].some(i =>
   /otp|one.?time|verif|2fa|인증|코드|code/i.test(`${i.name} ${i.id} ${i.placeholder} ${i.getAttribute('aria-label')||''}`)))"""
 CAPTCHA_JS = r"""() => [...document.querySelectorAll('iframe')].some(f =>
   /recaptcha|hcaptcha|turnstile|captcha/i.test(f.src || ''))"""
-PW_VISIBLE_JS = r"""() => [...document.querySelectorAll('input[type=password]')].some(i => i.offsetParent)"""
-
 PW_COUNT_JS = r"""() => [...document.querySelectorAll('input[type=password]')].filter(i => i.offsetParent).length"""
 
 
@@ -23,8 +21,7 @@ def keychain_password(server, account):
 AUTOFILL_JS = r"""el => { try { return el.matches(':autofill') } catch (e) {}
   try { return el.matches(':-webkit-autofill') } catch (e) { return false } }"""
 # Chrome hides autofilled values from JS until a user gesture, so "filled" = value OR :autofill.
-FILLED_JS = r"""el => el.value.length > 0 || (() => { try { return el.matches(':autofill') } catch (e) {
-  try { return el.matches(':-webkit-autofill') } catch (e2) { return false } } })()"""
+FILLED_JS = f"el => el.value.length > 0 || ({AUTOFILL_JS})(el)"
 
 
 async def is_autofilled(page, idx):
@@ -63,28 +60,25 @@ async def submit(page, plan):
     await settle(page)
 
 
-# Sign-up forms: the "confirm password" twin of the located field. Only when the form has exactly two
+# Sign-up forms: a password field plus its "confirm password" twin. Only when the form has exactly two
 # visible password inputs and just the second is labelled as a confirmation (so "current / new
-# password" forms never match). Tags the twin and returns whether there is one; reads no values.
-CONFIRM_JS = r"""el => {
-  document.querySelectorAll('[data-lh-confirm]').forEach(e => e.removeAttribute('data-lh-confirm'));
-  if (!el.form) return false;
-  const pws = [...el.form.querySelectorAll('input[type=password]')].filter(i => i.offsetParent);
+# password" forms never match). Returns [password, twin] or null; reads no values.
+SIGNUP_PAIR_JS = r"""form => {
+  const pws = [...form.querySelectorAll('input[type=password]')].filter(i => i.offsetParent);
   const isConfirm = i => /확인|다시|재입력|confirm|repeat|re-?enter|re-?type|again/i.test(
     [i.name, i.id, i.placeholder, i.getAttribute('aria-label'), ...[...(i.labels || [])].map(l => l.innerText)].join(' '));
-  if (pws.length !== 2 || !pws.includes(el) || isConfirm(pws[0]) || !isConfirm(pws[1])) return false;
-  pws.find(i => i !== el).setAttribute('data-lh-confirm', '1');
-  return true;
+  return pws.length === 2 && !isConfirm(pws[0]) && isConfirm(pws[1]) ? pws : null;
 }"""
-
-
-# Same rule as CONFIRM_JS, page-wide and read-only: only picks the title of the approval message.
-SIGNUP_JS = r"""() => [...document.forms].some(f => {
-  const pws = [...f.querySelectorAll('input[type=password]')].filter(i => i.offsetParent);
-  const isConfirm = i => /확인|다시|재입력|confirm|repeat|re-?enter|re-?type|again/i.test(
-    [i.name, i.id, i.placeholder, i.getAttribute('aria-label'), ...[...(i.labels || [])].map(l => l.innerText)].join(' '));
-  return pws.length === 2 && !isConfirm(pws[0]) && isConfirm(pws[1]);
-})"""
+# Tags the twin of the located field and returns whether there is one.
+CONFIRM_JS = f"""el => {{
+  document.querySelectorAll('[data-lh-confirm]').forEach(e => e.removeAttribute('data-lh-confirm'));
+  const pair = el.form && ({SIGNUP_PAIR_JS})(el.form);
+  if (!pair || !pair.includes(el)) return false;
+  pair.find(i => i !== el).setAttribute('data-lh-confirm', '1');
+  return true;
+}}"""
+# Page-wide and read-only: only picks the title of the approval message.
+SIGNUP_JS = f"() => [...document.forms].some(f => ({SIGNUP_PAIR_JS})(f))"
 
 
 async def is_signup(page):
@@ -129,9 +123,10 @@ async def verify(page, signup_url=None):
                 return "manual_needed", "captcha"
             if await page.evaluate(OTP_JS):
                 return "manual_needed", "otp"
-            if await page.evaluate(PW_VISIBLE_JS):
+            passwords = await page.evaluate(PW_COUNT_JS)
+            if passwords:
                 # Sites that send a new member to the login page.
-                if signup_url and _path(page.url) != _path(signup_url) and await page.evaluate(PW_COUNT_JS) == 1:
+                if signup_url and _path(page.url) != _path(signup_url) and passwords == 1:
                     return "ok", "sign-up submitted, now on login page (login needed)"
                 return "failed", "still on login page (wrong password or extra step)"
             return "ok", "logged in"

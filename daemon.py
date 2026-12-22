@@ -32,7 +32,7 @@ from playwright.async_api import async_playwright
 
 import fill
 import locate
-import mano_fallback
+import mano
 from approval import AutoApproveLocalhost, Telegram
 
 HOME = Path(os.environ.get("LH_HOME") or Path.home() / ".login-handoff")
@@ -82,7 +82,7 @@ class LLM:
         self.manage = cfg.get("llm_manage", True)  # False when pointing at Magnitude/Ollama etc.
         self.idle = cfg.get("llm_idle_sec", 600)
         beside = Path(sys.executable).parent / "mlx_lm.server"  # same venv as this daemon
-        self.server = cfg.get("llm_server_bin") or (str(beside) if beside.exists() else shutil.which("mlx_lm.server"))
+        self.server = str(beside) if beside.exists() else shutil.which("mlx_lm.server")
         self.hf_home = cfg.get("hf_home")
         self.proc = None
         self.last = 0
@@ -129,6 +129,14 @@ class LLM:
                 self.proc = None
 
 
+class Stopped(Exception):
+    """The user said no or gave no answer: end the request as "denied"."""
+
+    def __init__(self, step, detail):
+        super().__init__(detail)
+        self.step, self.detail = step, detail
+
+
 class Flow:
     """Per-request state: the origin the user approved and the credential sources for it."""
 
@@ -142,14 +150,24 @@ class Flow:
         self.cache = {}
 
     async def account(self):
+        """The login ID. Raises Stopped if the user gives none."""
         if self.site:
             return self.site["account"]
         if "account" not in self.cache:
             self.cache["account"] = await self.d.approver.ask_text(
                 f"🆔 {self.origin}\nReply with your login ID or email.", label=f"login ID for {urlsplit(self.origin).netloc}")
+        if not self.cache["account"]:
+            raise Stopped("telegram_input", "no id given")
         return self.cache["account"]
 
     async def secret(self):
+        """The password. Raises Stopped if there is none."""
+        value = await self._secret()
+        if not value:
+            raise Stopped("telegram_input", "no password given")
+        return value
+
+    async def _secret(self):
         if self.site and self.d.args.test_browser and "test_password" in self.site:
             return self.site["test_password"]  # fixture for the localhost test pages only
         if self.site:
@@ -159,19 +177,19 @@ class Flow:
             return None
         return await self.d.approver.ask_text(f"🔑 {self.origin}\nReply with your password.", label=f"password for {urlsplit(self.origin).netloc}")
 
-    async def origin_ok(self, page):
+    async def check_origin(self, page):
         """Before anything is typed or submitted: is the tab still on the approved origin?
-        If it moved (SSO, redirect), ask the user once for the new origin."""
+        If it moved (SSO, redirect), ask the user once for the new origin; Stopped if they refuse."""
         now = origin_of(page.url)
         if now == self.origin:
-            return True
+            return
         ok = await self.d.approver.ask(
             f"↪️ The login tab moved to another site.\nApproved site: {self.origin}\nCurrent site: {now}\n"
             "Continue on the current site?", options=[("Stop", False), ("Continue here", True)])
         log(step="origin_change", status="approved" if ok else "stopped", detail=f"{self.origin} -> {now}")
-        if ok:
-            self.set_origin(now)
-        return bool(ok)
+        if not ok:
+            raise Stopped("origin_change", f"tab moved to {now}")
+        self.set_origin(now)
 
 
 class Daemon:
@@ -211,7 +229,7 @@ class Daemon:
         return f.read_text().strip() if f.exists() else None
 
     async def cdp_endpoint(self):
-        ws = await asyncio.to_thread(self._read_ws) or self.cfg.get("cdp_ws")
+        ws = await asyncio.to_thread(self._read_ws)
         if not ws:
             raise RuntimeError("no cdp_ws (Chrome closed, remote debugging off, or no Full Disk Access)")
         return ws
@@ -254,16 +272,16 @@ class Daemon:
     async def _press_allow(self, conn):
         """Mano-P presses Allow on Chrome's dialog without asking: the dialog comes from our
         own connection attempt. The user is only told about it. Needs mano-cua and "auto_allow"."""
-        if not (self.cfg.get("auto_allow", True) and mano_fallback.available()):
+        if not (self.cfg.get("auto_allow", True) and mano.available()):
             await self.approver.send("🔌 Chrome is asking to allow remote debugging. Please press Allow within 4 minutes.")
             return
-        if mano_fallback.screen_locked():
+        if mano.screen_locked():
             await self.approver.send("🔒 The Mac is locked, so Mano-P can't press Allow in Chrome. "
                                      "Please unlock it and press Allow within 4 minutes.")
             return
         await self.approver.send("🖱 Chrome is asking to allow remote debugging. Mano-P is pressing Allow…")
         for _ in range(2):
-            click = asyncio.create_task(mano_fallback.click_chrome_allow())
+            click = asyncio.create_task(mano.click_chrome_allow())
             click.add_done_callback(lambda t: t.cancelled() or t.exception())  # keep errors quiet
             await asyncio.wait({conn, click}, return_when=asyncio.FIRST_COMPLETED)
             done, _ = await asyncio.wait({conn}, timeout=5)
@@ -326,6 +344,8 @@ class Daemon:
             try:
                 res = await (self._run_consent(url, origin, source) if kind == "consent"
                              else self._run(url, origin, source))
+            except Stopped as e:
+                res = {"status": "denied", "step": e.step, "detail": e.detail}
             except Exception as e:  # Playwright timeouts, strict-mode errors, closed tabs …
                 # first line only: Playwright call logs below it may echo locator details
                 res = {"status": "failed", "step": "flow", "detail": f"{type(e).__name__}: {str(e).splitlines()[0][:100] if str(e) else ''}"}
@@ -347,7 +367,7 @@ class Daemon:
         except Exception as e:  # the result still goes back to the caller
             log(step="report", status="failed", detail=type(e).__name__)
 
-    async def _locate(self, page, step):
+    async def _locate(self, page):
         """Rule-based fast path first (no LLM, ~0s); the local LLM only for unusual forms."""
         plan = await locate.locate_fast(page)
         if plan:
@@ -369,19 +389,14 @@ class Daemon:
         autofill_tried = False
         for step in range(4):
             try:
-                plan, by = await self._locate(page, step)
+                plan, by = await self._locate(page)
             except Exception as e:
                 log(origin=origin, step=f"locate{step}", status="llm_failed", detail=f"{type(e).__name__}: {e}"[:120])
                 return await self._mano_path(page, flow)
-            if not await flow.origin_ok(page):
-                return {"status": "denied", "step": "origin_change", "detail": f"tab moved to {origin_of(page.url)}"}
+            await flow.check_origin(page)
             uidx, pidx = plan.get("username_idx"), plan.get("password_idx")
             if pidx is None:  # two-step login: id first
-                acct = None
-                if not await fill.is_filled(page, uidx):
-                    acct = await flow.account()
-                    if not acct:
-                        return {"status": "denied", "step": "telegram_input", "detail": "no id given"}
+                acct = None if await fill.is_filled(page, uidx) else await flow.account()
                 await fill.do_username_step(page, plan, acct)
                 continue
             # 1) Chrome autofill: just press the login button
@@ -397,13 +412,8 @@ class Daemon:
             acct = None
             if uidx is not None and not await fill.is_filled(page, uidx):
                 acct = await flow.account()
-                if not acct:
-                    return {"status": "denied", "step": "telegram_input", "detail": "no id given"}
             s = await flow.secret()
-            if not s:
-                return {"status": "denied", "step": "telegram_input", "detail": "no password given"}
-            if not await flow.origin_ok(page):  # the Telegram wait can be long; re-check before typing
-                return {"status": "denied", "step": "origin_change", "detail": f"tab moved to {origin_of(page.url)}"}
+            await flow.check_origin(page)  # the Telegram wait can be long; re-check before typing
             try:
                 signup_url = await fill.do_password_step(page, plan, acct, s)
             finally:
@@ -436,7 +446,7 @@ class Daemon:
         if not choice:
             return {"status": "denied", "step": "approval", "detail": "user denied or timeout"}
         if origin_of(page.url) != origin:  # the tab moved while we waited for the answer
-            return {"status": "denied", "step": "origin_change", "detail": f"tab moved to {origin_of(page.url)}"}
+            raise Stopped("origin_change", f"tab moved to {origin_of(page.url)}")
         if choice == "all" and plan["all"] is not None:
             targets = [plan["all"]]
         elif choice == "all":
@@ -460,30 +470,24 @@ class Daemon:
         return {"status": "ok", "step": "verify(consent)", "detail": f"agreed: {choice}"}
 
     async def _mano_path(self, page, flow):
-        if self.args.no_mano or not mano_fallback.available():
+        if self.args.no_mano or not mano.available():
             return await self._manual("login form not found (Mano-P fallback not available)")
-        if mano_fallback.screen_locked():
+        if mano.screen_locked():
             return await self._manual("LLM failed and screen is locked (Mano-P skipped)")
         try:
-            pw_visible = await page.evaluate(fill.PW_VISIBLE_JS)
-            if not await mano_fallback.click_field(page, "username"):
+            pw_visible = await page.evaluate(fill.PW_COUNT_JS)
+            if not await mano.click_field(page, "username"):
                 return await self._manual("Mano-P could not click username")
             acct = await flow.account()
-            if not acct:
-                return {"status": "denied", "step": "telegram_input", "detail": "no id given"}
-            if not await flow.origin_ok(page):
-                return {"status": "denied", "step": "origin_change", "detail": f"tab moved to {origin_of(page.url)}"}
+            await flow.check_origin(page)
             await fill.insert_into_focused(page, False, acct)
             if not pw_visible:  # two-step: submit the id and look again
                 await page.keyboard.press("Enter")
                 await fill.settle(page)
-            if not await mano_fallback.click_field(page, "password"):
+            if not await mano.click_field(page, "password"):
                 return await self._manual("Mano-P could not click password")
             s = await flow.secret()
-            if not s:
-                return {"status": "denied", "step": "telegram_input", "detail": "no password given"}
-            if not await flow.origin_ok(page):
-                return {"status": "denied", "step": "origin_change", "detail": f"tab moved to {origin_of(page.url)}"}
+            await flow.check_origin(page)
             try:
                 await fill.insert_into_focused(page, True, s)
             finally:
@@ -492,6 +496,8 @@ class Daemon:
             await fill.settle(page)
             status, detail = await fill.verify(page)
             return {"status": status, "step": "verify(mano)", "detail": detail}
+        except Stopped:
+            raise
         except Exception as e:
             return await self._manual(f"Mano-P path error: {type(e).__name__}")
 

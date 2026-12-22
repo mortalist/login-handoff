@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import approval  # noqa: E402
 import daemon  # noqa: E402
 import locate  # noqa: E402
+import mano  # noqa: E402
 
 
 def el(idx, tag="input", type="text", form=0, **kw):
@@ -259,6 +260,62 @@ class WallHook(unittest.TestCase):
 
     def test_ordinary_page_gives_no_hint(self):
         self.assertEqual(self.run_hook("Weather today: sunny"), "")
+
+
+class StopsBeforeTyping(unittest.IsolatedAsyncioTestCase):
+    """A refusal or a missing answer ends the request as "denied" and nothing reaches the page."""
+
+    async def run_flow(self, mano_path=False, tab="https://example.com/login", secret="s3cret", stay=True):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(daemon, "LOG", Path(tmp, "log.txt")):
+            d = daemon.Daemon(mock.Mock(test_browser=True, telegram=False, no_mano=False))
+            d.approver = mock.Mock(send=mock.AsyncMock(), ask=mock.AsyncMock(side_effect=[True, stay]),
+                                   ask_text=mock.AsyncMock(side_effect=["me", secret]))
+            page = mock.Mock(url=tab, evaluate=mock.AsyncMock(return_value=1))
+            d._page_for = mock.AsyncMock(return_value=(page, None))
+            d._locate = mock.AsyncMock(side_effect=ValueError("no form") if mano_path else None,
+                                       return_value=({"username_idx": 0, "password_idx": 1}, "rules"))
+            no = mock.AsyncMock(return_value=False)
+            with mock.patch.multiple(daemon.fill, is_signup=no, is_filled=no, is_autofilled=no,
+                                     do_password_step=mock.AsyncMock(), insert_into_focused=mock.AsyncMock()), \
+                    mock.patch.multiple(daemon.mano, available=lambda: True, screen_locked=lambda: False,
+                                        click_field=mock.AsyncMock(return_value=True)):
+                res = await d.handle("https://example.com/login", "claude")
+                typed = [c.args[-1] for f in (daemon.fill.do_password_step, daemon.fill.insert_into_focused)
+                         for c in f.call_args_list]
+            await asyncio.gather(*d.reports)
+        return res, typed
+
+    async def test_no_password_given(self):
+        for mano_path in (False, True):
+            res, typed = await self.run_flow(mano_path, secret=None)
+            self.assertEqual((res["status"], res["step"], res["detail"]), ("denied", "telegram_input", "no password given"))
+            self.assertNotIn("s3cret", typed)
+
+    async def test_refused_origin(self):
+        for mano_path in (False, True):
+            res, typed = await self.run_flow(mano_path, tab="https://sso.example.net/", stay=False)
+            self.assertEqual((res["status"], res["step"], res["detail"]),
+                             ("denied", "origin_change", "tab moved to https://sso.example.net"))
+            self.assertEqual(typed, [])
+
+
+class ManoClick(unittest.TestCase):
+    def click(self, code, locked=False):
+        with tempfile.TemporaryDirectory() as tmp:
+            stub = Path(tmp, "mano-cua")
+            stub.write_text(f'#!/bin/sh\necho "$@" > "{tmp}/args"\nexit {code}\n')
+            stub.chmod(0o755)
+            with mock.patch.multiple(mano, MANO=str(stub), LOCK=f"{tmp}/lock", screen_locked=lambda: locked), \
+                    mock.patch.object(mano.subprocess, "run"), mock.patch.object(mano.time, "sleep"):
+                res = mano._click("click it")
+            return res, Path(tmp, "args").read_text() if Path(tmp, "args").exists() else ""
+
+    def test_result_follows_the_exit_code(self):
+        self.assertEqual(self.click(0), (True, "run --local --minimize --max-steps 5 click it\n"))
+        self.assertFalse(self.click(1)[0])
+
+    def test_locked_screen_runs_nothing(self):
+        self.assertEqual(self.click(0, locked=True), (False, ""))
 
 
 class Report(unittest.IsolatedAsyncioTestCase):

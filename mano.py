@@ -1,4 +1,7 @@
-"""Small wrapper around the mano-cua CLI (stdlib only)."""
+"""Optional: Mano-P (mano-cua, a local screen-control model) CLICKS things for us.
+It never receives secrets. Everything works without it, minus the auto-click of Chrome's allow
+dialog and the last-resort field search."""
+import asyncio
 import contextlib
 import fcntl
 import os
@@ -30,11 +33,6 @@ def screen_locked():
         return False
 
 
-def activate(app):
-    subprocess.run(["osascript", "-e", f'tell application "{app}" to activate'], capture_output=True, timeout=10)
-    time.sleep(1)
-
-
 @contextlib.contextmanager
 def mano_lock(wait=0):
     """Hold the shared lock. wait>0: retry up to that many seconds, else raise Busy at once."""
@@ -57,21 +55,40 @@ def mano_lock(wait=0):
         f.close()
 
 
-def run_mano(task, steps, timeout=900, app=None, url=None):
-    """Caller must hold mano_lock(). Returns (status, exit_code, last_action)."""
-    if app:
-        activate(app)
-    # caffeinate -d: no display sleep/screensaver (=> no auto-lock) while the run lasts
-    cmd = ["/usr/bin/caffeinate", "-dis", MANO, "run", "--local", "--minimize", "--max-steps", str(steps)]
-    if url:
-        cmd += ["--url", url]
-    cmd.append(task)
-    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+def _click(task):
+    """Blocking: lock-screen check + shared lock + Mano-P on Chrome. True if Mano-P finished cleanly."""
+    if screen_locked():
+        return False
     try:
-        out, _ = p.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        os.killpg(p.pid, signal.SIGTERM)
-        out, _ = p.communicate()
-    status = (re.findall(r"Status:\s*(\S+)", out or "") or ["UNKNOWN"])[-1]
-    last = (re.findall(r"Last action:\s*(.+)", out or "") or [""])[-1].strip()
-    return status, p.returncode, last
+        with mano_lock(wait=30):
+            subprocess.run(["osascript", "-e", 'tell application "Google Chrome" to activate'], capture_output=True, timeout=10)
+            time.sleep(1)
+            # caffeinate -d: no display sleep/screensaver (=> no auto-lock) while the run lasts
+            p = subprocess.Popen(["/usr/bin/caffeinate", "-dis", MANO, "run", "--local", "--minimize", "--max-steps", "5", task],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            try:
+                return p.wait(timeout=600) == 0
+            except subprocess.TimeoutExpired:
+                os.killpg(p.pid, signal.SIGTERM)
+                p.wait()
+                return False
+    except Busy:
+        return False
+
+
+async def click_field(page, field):
+    """field: 'username' or 'password'. Returns True if Mano-P finished."""
+    await page.bring_to_front()  # switches the tab; _click activates the window
+    what = {"username": "user ID / email", "password": "password"}[field]
+    task = (f"In the Google Chrome window, click once on the {what} input box of the login form. "
+            "Do not type anything. Then finish.")
+    return await asyncio.to_thread(_click, task)
+
+
+async def click_chrome_allow():
+    """Click [허용/Allow] once on Chrome's remote-debugging consent dialog. Called right after the
+    daemon itself started a CDP connection. Returns True if Mano-P finished."""
+    task = ("Google Chrome is showing a dialog titled 'Allow remote debugging?'. "
+            "Click its Allow (허용) button once, then finish. "
+            "Do not click Cancel, Settings or anything else.")
+    return await asyncio.to_thread(_click, task)

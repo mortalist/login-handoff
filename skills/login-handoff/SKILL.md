@@ -19,17 +19,17 @@ Claude only **asks**. After the user approves on Telegram, the `login-handoff` d
 | `status` | Check the daemon and its Chrome connection |
 
 ## `<url>` / `consent <url>`
-1. Check the daemon: `launchctl print gui/$(id -u)/io.github.login-handoff.daemon | grep -E 'state|pid'`. If it is not running, follow `start` first.
-2. Make sure the URL is open in a tab with Claude in Chrome; open it if not. The daemon works on **a tab with the same origin**.
-3. Send the request:
+1. Make sure the URL is open in a tab with Claude in Chrome; open it if not. The daemon works on **a tab with the same origin**.
+2. Send the request:
    - Login: `python3 "$LH/request.py" <url>`
    - Consent: `python3 "$LH/request.py" --consent <url>`
    - It waits for the user on Telegram, so use a long timeout (600000 ms).
-4. Handle the result (exit code):
+3. Handle the result (exit code):
    - `ok` (0): continue in the same tab. Check the page with read_page.
    - `denied` (2): the user denied it or it timed out. Do not retry; tell the user.
    - `manual_needed` (3): an OTP, a CAPTCHA or similar. Ask the user to do it, and wait.
    - `failed` (1): pass on the `detail`.
+     - `daemon unreachable`: it is not running. Follow `start` below, then send the request once more.
      - If attaching failed, ask the user to check Chrome for an **"Allow remote debugging?"** dialog. It appears for each new connection. Remote debugging may also be turned off.
      - `no tab with that origin`: the tab was closed or moved. Open the login page again.
 

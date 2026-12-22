@@ -6,6 +6,5 @@
   "llm_model": "mlx-community/Qwen3-8B-4bit",
   "llm_manage": true,
   "llm_idle_sec": 600,
-  "hf_home": null,
-  "cdp_ws": null
+  "hf_home": null
 }
