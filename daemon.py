@@ -184,6 +184,7 @@ class Daemon:
         self.llm = LLM(self.cfg)
         self.lock = asyncio.Lock()
         self.attach_lock = asyncio.Lock()
+        self.reports = set()
         self.browser = None
         self.ctx = None
         self.failed_ws = None  # ws URL whose attach failed/was cancelled: keepalive won't retry it
@@ -302,9 +303,7 @@ class Daemon:
             ctx = await self.ensure_attached()
         except Exception:
             self.browser = None
-            await self.approver.send("⚠️ Chrome 연결 실패 — chrome://inspect 원격 디버깅이 꺼져 있거나 "
-                                     "devtools-port-sync에 전체 디스크 접근 권한이 없음")
-            return None, {"status": "failed", "step": "attach", "detail": "cannot attach to Chrome (remote debugging off?)"}
+            return None, {"status": "failed", "step": "attach", "detail": "cannot attach to Chrome (remote debugging off, or devtools-port-sync has no Full Disk Access)"}
         origin = origin_of(url)
         cands = [p for p in ctx.pages if origin_of(p.url) == origin]
         exact = [p for p in cands if p.url == url]
@@ -331,7 +330,9 @@ class Daemon:
                 # first line only: Playwright call logs below it may echo locator details
                 res = {"status": "failed", "step": "flow", "detail": f"{type(e).__name__}: {str(e).splitlines()[0][:100] if str(e) else ''}"}
         log(origin=origin, source=source, kind=kind, **res)
-        await self._report(origin, kind, res)
+        report = asyncio.create_task(self._report(origin, kind, res))  # the caller must not wait for Telegram
+        self.reports.add(report)
+        report.add_done_callback(self.reports.discard)
         return res
 
     async def _report(self, origin, kind, res):
