@@ -102,8 +102,8 @@ class TelegramChat(unittest.IsolatedAsyncioTestCase):
     def deleted(self):
         return [b["message_id"] for m, b in self.calls if m == "deleteMessage"]
 
-    async def ask_text(self, reply, label="example.com 비밀번호", timeout=5):
-        task = asyncio.create_task(self.t.ask_text("질문?", label=label, timeout=timeout))
+    async def ask_text(self, reply, label="password for example.com", timeout=5):
+        task = asyncio.create_task(self.t.ask_text("Question?", label=label, timeout=timeout))
         await self.until(lambda: self.t.waiting_text or task.done())
         question = self.t.question_id
         if reply is not None:
@@ -112,19 +112,19 @@ class TelegramChat(unittest.IsolatedAsyncioTestCase):
         return res, question
 
     async def test_button_press_is_confirmed(self):
-        for i, (label, value) in enumerate([("승인", True), ("거부", False)]):
+        for i, (label, value) in enumerate([("Approve", True), ("Deny", False)]):
             self.calls.clear()
-            task = asyncio.create_task(self.t.ask("로그인?"))
+            task = asyncio.create_task(self.t.ask("Login?"))
             await self.until(lambda: self.calls)
             self.press(f"{i}:{next(iter(self.t.pending))}")
             self.assertEqual(await task, value)
-            self.assertIn(f"[{label}] 확인", self.texts()[-1])
+            self.assertIn(f"You chose [{label}]", self.texts()[-1])
             self.assertIn("editMessageReplyMarkup", [m for m, _ in self.calls])
 
     async def test_expired_button_is_not_confirmed_as_approved(self):
         self.press("0:gone")
         await self.settle()
-        self.assertIn("만료", self.texts()[-1])
+        self.assertIn("expired", self.texts()[-1])
         self.assertNotIn("✅", self.texts()[-1])
 
     async def test_answer_is_confirmed_and_chat_cleaned(self):
@@ -132,7 +132,7 @@ class TelegramChat(unittest.IsolatedAsyncioTestCase):
         await self.settle()
         self.assertEqual(res, "s3cret")
         self.assertCountEqual(self.deleted(), [question, 1000])
-        self.assertIn("example.com 비밀번호 입력을 받았습니다", self.texts()[-1])
+        self.assertIn("Received: password for example.com", self.texts()[-1])
         self.assertNotIn("s3cret", str(self.calls))
 
     async def test_question_is_removed_after_cancel_and_timeout(self):
@@ -145,13 +145,13 @@ class TelegramChat(unittest.IsolatedAsyncioTestCase):
 
     async def test_confirmation_comes_before_the_next_question(self):
         self.delay = 0.01
-        task = asyncio.create_task(self.t.ask("승인?"))
+        task = asyncio.create_task(self.t.ask("Approve?"))
         await self.until(lambda: self.calls)
 
         async def flow():
             await task
-            await self.t.ask_text("아이디?", label="아이디")
-            await self.t.ask_text("비밀번호?", label="비밀번호")
+            await self.t.ask_text("ID?", label="ID")
+            await self.t.ask_text("Password?", label="password")
         run = asyncio.create_task(flow())
         self.press(f"0:{next(iter(self.t.pending))}")
         await self.until(lambda: self.t.waiting_text)
@@ -160,11 +160,13 @@ class TelegramChat(unittest.IsolatedAsyncioTestCase):
         await self.until(lambda: self.t.waiting_text not in (None, first))
         self.msg("pw", mid=1001)
         await run
-        order = [t[:6] for t in self.texts()]
-        self.assertEqual(order, ["승인?", "✅ [승인]", "아이디?\n(", "✅ 아이디 ", "비밀번호?\n", "✅ 비밀번호"])
+        expected = ["Approve?", "✅ You chose", "ID?", "✅ Received: ID", "Password?", "✅ Received: password"]
+        self.assertEqual(len(self.texts()), len(expected))
+        for got, start in zip(self.texts(), expected):
+            self.assertTrue(got.startswith(start), got)
 
     async def test_message_older_than_the_question_is_not_the_answer(self):
-        task = asyncio.create_task(self.t.ask_text("비밀번호?", label="비밀번호"))
+        task = asyncio.create_task(self.t.ask_text("Password?", label="password"))
         await self.until(lambda: self.t.waiting_text)
         self.msg("typed too early", mid=self.t.question_id - 1)
         self.assertFalse(self.t.waiting_text.done())
@@ -174,7 +176,7 @@ class TelegramChat(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.deleted()), 3)
 
     async def test_telegram_outage_after_the_answer_does_not_lose_it(self):
-        task = asyncio.create_task(self.t.ask_text("질문?", label="비밀번호"))
+        task = asyncio.create_task(self.t.ask_text("Question?", label="password"))
         await self.until(lambda: self.t.waiting_text)
         self.broken = {"deleteMessage", "sendMessage"}
         self.msg("s3cret")
@@ -197,8 +199,8 @@ class TelegramChat(unittest.IsolatedAsyncioTestCase):
         self.broken = {"deleteMessage"}
         await self.ask_text("s3cret")
         await self.settle()
-        self.assertIn("지우지 못했습니다", " ".join(self.texts()))
-        self.assertNotIn("삭제함", " ".join(self.texts()))
+        self.assertIn("couldn't delete", " ".join(self.texts()))
+        self.assertNotIn("was deleted", " ".join(self.texts()))
 
     async def test_late_reply_is_deleted(self):
         self.msg("late-s3cret")
@@ -207,7 +209,7 @@ class TelegramChat(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("late-s3cret", str(self.calls))
 
     async def test_sticker_keeps_waiting(self):
-        task = asyncio.create_task(self.t.ask_text("질문?", label="비밀번호"))
+        task = asyncio.create_task(self.t.ask_text("Question?", label="password"))
         await self.until(lambda: self.t.waiting_text)
         self.msg(None)
         self.assertFalse(self.t.waiting_text.done())
@@ -217,9 +219,9 @@ class TelegramChat(unittest.IsolatedAsyncioTestCase):
     async def test_failed_question_leaves_nothing_pending(self):
         self.broken = {"sendMessage"}
         with self.assertRaises(RuntimeError):
-            await self.t.ask("승인?")
+            await self.t.ask("Approve?")
         with self.assertRaises(RuntimeError):
-            await self.t.ask_text("질문?", label="비밀번호")
+            await self.t.ask_text("Question?", label="password")
         self.assertEqual((self.t.pending, self.t.waiting_text), ({}, None))
 
     async def test_strangers_are_ignored(self):
@@ -227,6 +229,14 @@ class TelegramChat(unittest.IsolatedAsyncioTestCase):
         await self.settle()
         self.t.on_command.assert_not_called()
         self.assertEqual(self.calls, [])
+
+
+class Language(unittest.TestCase):
+    def test_bot_text_is_english(self):
+        """Korean belongs only in page matching (locate.py, fill.py), not in what the user reads."""
+        for name in ("approval.py", "daemon.py"):
+            src = (Path(daemon.__file__).parent / name).read_text(encoding="utf-8")
+            self.assertNotRegex(src, "[가-힣]", name)
 
 
 class Report(unittest.IsolatedAsyncioTestCase):
