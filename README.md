@@ -53,22 +53,25 @@ Use it for your own accounts only, and check that the site's terms allow automat
 
 ## Setup
 
-1. **Install.** `./install.sh` creates the venv, builds the helper, and writes the launchd plists and the `/login-handoff` skill. It starts nothing and keeps existing files. Then download the model once (about 4.6 GB):
-   ```bash
-   .venv/bin/hf download mlx-community/Qwen3-8B-4bit
-   ```
-2. **Telegram.** Create a bot with [@BotFather](https://t.me/BotFather) and store its token (you are prompted, so it stays out of your shell history):
-   ```bash
-   security add-generic-password -s login-handoff-telegram -a bot -w
-   ```
-   Send your bot a message, look up your chat id, and put it into `~/.login-handoff/config.json` as `telegram_chat_id`. Do this before starting the daemon, and never let an agent call `getUpdates`: it could show a password you typed.
-3. **Chrome.** Turn on remote debugging at `chrome://inspect/#remote-debugging`. Give **only** `~/.login-handoff/bin/devtools-port-sync` Full Disk Access (System Settings → Privacy & Security). It is a small C program that copies Chrome's debugging address, so Python doesn't need that permission.
-4. **Mano-P (optional).** The Python that runs the daemon needs Accessibility permission. This applies to every script run by that Python.
-5. **Keychain (optional).** Add the site to `~/.login-handoff/sites.json` (see `sites.example.json`), then:
-   ```bash
-   security add-internet-password -s www.example.com -a me@example.com -w
-   ```
-6. **Start.** Run the two `launchctl bootstrap` commands that `install.sh` printed.
+Run `./install.sh` in a terminal. It writes the files, then walks you through the rest and starts the daemon:
+
+1. **Telegram.** Create a bot with [@BotFather](https://t.me/BotFather) and paste its token (hidden, stored in Keychain). Then send the bot the one-time code shown in the terminal, so that only your chat can approve requests.
+2. **Local model.** Say yes to the download (about 4.6 GB).
+3. **Chrome.** Turn on remote debugging at `chrome://inspect/#remote-debugging`, and give **only** `~/.login-handoff/bin/devtools-port-sync` Full Disk Access (System Settings → Privacy & Security). It is a small C program that copies Chrome's debugging address, so Python doesn't need that permission. The installer checks both and tells you what is missing.
+
+If you stop halfway, run it again; it skips what is done. Started without a terminal (for example by an agent), it only writes the files.
+
+**Updating:** `git pull && ./install.sh`. This also updates the skill. If you edited the installed skill file, your version is saved in `~/.login-handoff/` first. Your config, sites and the built helper are kept.
+
+**Optional**
+- *Wall-detection hook:* add the JSON that `install.sh` prints to `~/.claude/settings.json`.
+- *Mano-P:* the Python that runs the daemon needs Accessibility permission. This applies to every script run by that Python.
+- *Keychain:* add the site to `~/.login-handoff/sites.json` (see `sites.example.json`), then:
+  ```bash
+  security add-internet-password -s www.example.com -a me@example.com -w
+  ```
+
+Never let an agent call the bot's `getUpdates`: it could show a password you typed.
 
 ## Usage
 
