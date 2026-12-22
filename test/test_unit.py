@@ -87,10 +87,61 @@ class TelegramChat(unittest.IsolatedAsyncioTestCase):
             await self.t._handle(self.msg("late-s3cret"), None)
         self.assertNotIn("메시지를 지웠습니다", str(self.t.send.call_args_list))
 
+    def sent(self):
+        return " ".join(c.kwargs.get("text", "") for c in self.t._call.call_args_list)
+
+    async def press(self, data):
+        await self.t._handle({"callback_query": {"id": "q", "from": {"id": 1}, "data": data,
+                                                 "message": {"message_id": 5}}}, None)
+
+    async def test_button_press_is_confirmed(self):
+        for i, (label, value) in enumerate([("승인", True), ("거부", False)]):
+            self.t._call.reset_mock()
+            fut = daemon.asyncio.get_running_loop().create_future()
+            self.t.pending["n"] = (fut, [("승인", True), ("거부", False)])
+            await self.press(f"{i}:n")
+            self.assertEqual(fut.result(), value)
+            self.assertIn(f"[{label}] 확인", self.sent())
+            self.assertIn("editMessageReplyMarkup", self.methods())
+
+    async def test_expired_button_is_not_confirmed_as_approved(self):
+        await self.press("0:gone")
+        self.assertIn("만료", self.sent())
+        self.assertNotIn("✅", self.sent())
+
+    async def test_typed_answer_is_confirmed_without_repeating_it(self):
+        self.t.waiting_text = daemon.asyncio.get_running_loop().create_future()
+        await self.t._handle(self.msg("s3cret"), None)
+        self.assertIn("입력을 받았습니다", self.sent())
+        self.assertNotIn("s3cret", str(self.t._call.call_args_list))
+
+    async def test_failed_confirmation_does_not_lose_the_answer(self):
+        self.t._call.return_value = 0
+        fut = self.t.waiting_text = daemon.asyncio.get_running_loop().create_future()
+        with mock.patch.object(approval.asyncio, "sleep", mock.AsyncMock()):
+            await self.t._handle(self.msg("s3cret"), None)
+        self.assertEqual(fut.result(), "s3cret")
+        self.assertNotIn("삭제함", self.sent())
+
+    async def test_sticker_keeps_waiting(self):
+        fut = self.t.waiting_text = daemon.asyncio.get_running_loop().create_future()
+        await self.t._handle(self.msg(None), None)
+        self.assertFalse(fut.done())
+
     async def test_strangers_are_ignored(self):
         await self.t._handle(self.msg("/login https://example.com", chat=2), None)
         self.t.on_command.assert_not_called()
         self.assertEqual(self.methods(), [])
+
+
+class Report(unittest.IsolatedAsyncioTestCase):
+    async def test_outcome_is_reported_once(self):
+        d = mock.Mock(approver=mock.Mock(send=mock.AsyncMock()))
+        for step, status, sent in (("verify(rules)", "ok", True), ("verify(rules)", "failed", True),
+                                   ("approval", "denied", False), ("fallback", "manual_needed", False)):
+            d.approver.send.reset_mock()
+            await daemon.Daemon._report(d, "https://example.com", "login", {"status": status, "step": step, "detail": "x"})
+            self.assertEqual(d.approver.send.called, sent, step)
 
 
 if __name__ == "__main__":

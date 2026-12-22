@@ -196,8 +196,7 @@ class Daemon:
         if not is_web_url(url):
             await self.approver.send("사용법: /login https://… 또는 /consent https://…")
             return
-        res = await self.handle(url, source="telegram", kind=kind)
-        await self.approver.send(f"결과: {res['status']} ({res['detail']})")
+        await self.handle(url, source="telegram", kind=kind)  # reports the result itself
 
     # ---------- browser ----------
     @staticmethod
@@ -332,7 +331,20 @@ class Daemon:
                 # first line only: Playwright call logs below it may echo locator details
                 res = {"status": "failed", "step": "flow", "detail": f"{type(e).__name__}: {str(e).splitlines()[0][:100] if str(e) else ''}"}
         log(origin=origin, source=source, kind=kind, **res)
+        await self._report(origin, kind, res)
         return res
+
+    async def _report(self, origin, kind, res):
+        """Tell the user how it ended, whoever asked. Silent when Telegram already said so."""
+        if res["step"] in ("approval", "telegram_input", "fallback"):
+            return
+        what = "동의 처리" if kind == "consent" else "로그인"
+        head = {"ok": f"✅ {what} 완료", "manual_needed": "🙋 직접 처리가 필요합니다",
+                "denied": f"⛔ {what} 중단"}.get(res["status"], f"❌ {what} 실패")
+        try:
+            await self.approver.send(f"{head}\n사이트: {origin}\n결과: {res['detail']}")
+        except Exception as e:  # the result still goes back to the caller
+            log(step="report", status="failed", detail=type(e).__name__)
 
     async def _locate(self, page, step):
         """Rule-based fast path first (no LLM, ~0s); the local LLM only for unusual forms."""
