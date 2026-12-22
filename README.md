@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/handshake.jpg" alt="A human hand and a robot hand shaking hands" width="100%">
+</p>
+
 # login-handoff
 
 **Human-in-the-loop login handoff for browser AI agents (macOS).**
