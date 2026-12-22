@@ -1,9 +1,9 @@
 ---
-name: loginbot
-description: When a Claude in Chrome task is blocked by a login or sign-up password, or by terms/privacy consent checkboxes, ask the local login-handoff daemon to do that step (the user approves or types on Telegram). /loginbot <url>, /loginbot consent <url>, /loginbot start|stop|status
+name: login-handoff
+description: When a Claude in Chrome task is blocked by a login or sign-up password, or by terms/privacy consent checkboxes, ask the local login-handoff daemon to do that step (the user approves or types on Telegram). /login-handoff <url>, /login-handoff consent <url>, /login-handoff start|stop|status
 ---
 
-# /loginbot: hand off a login or consent wall
+# /login-handoff: hand off a login or consent wall
 
 Claude only **asks**. After the user approves on Telegram, the `login-handoff` daemon logs in using, in order, Chrome autofill, Keychain, or what the user types on Telegram. For consent pages it ticks the boxes the user chose (required only, or all). Claude gets back only `{status, step, detail}`.
 

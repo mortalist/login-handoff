@@ -520,7 +520,7 @@ class Daemon:
     async def main(self):
         HOME.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.umask(0o077)
-        if sock_alive(self.sock):  # e.g. `/loginbot start` while launchd's copy runs
+        if sock_alive(self.sock):  # e.g. `/login-handoff start` while launchd's copy runs
             print("login-handoff already running on", self.sock, file=sys.stderr)
             return
         self.pw = await async_playwright().start()

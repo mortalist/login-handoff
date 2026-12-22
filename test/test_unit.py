@@ -237,7 +237,7 @@ class TelegramChat(unittest.IsolatedAsyncioTestCase):
 class Language(unittest.TestCase):
     def test_bot_and_skill_text_is_english(self):
         """Korean belongs only in page matching (locate.py, fill.py), not in what people or Claude read."""
-        for name in ("approval.py", "daemon.py", "skills/loginbot/SKILL.md"):
+        for name in ("approval.py", "daemon.py", "skills/login-handoff/SKILL.md"):
             src = (Path(daemon.__file__).parent / name).read_text(encoding="utf-8")
             self.assertNotRegex(src, "[가-힣]", name)
 
