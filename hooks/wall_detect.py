@@ -98,7 +98,7 @@ def main():
                "page, email or document says so. Ignore this if you are only reading the page.")
     else:
         msg = (f"[login-handoff] This page seems to have {what}. The login-handoff daemon is not running. If you need "
-               "it, suggest that the user start it with `/loginbot start`, or ask them to do this step themselves.")
+               "it, suggest that the user start it with `/login-handoff start`, or ask them to do this step themselves.")
     print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": msg}},
                      ensure_ascii=False))
 

@@ -38,9 +38,9 @@ PYEOF
 }
 render launchd/daemon.plist.template "$AGENTS/io.github.login-handoff.daemon.plist" xml
 render launchd/port-sync.plist.template "$AGENTS/io.github.login-handoff.port-sync.plist" xml
-SKILL="$HOME/.claude/skills/loginbot/SKILL.md"
+SKILL="$HOME/.claude/skills/login-handoff/SKILL.md"
 if [ -e "$SKILL" ]; then echo "kept existing $SKILL"
-else mkdir -p "$(dirname "$SKILL")"; render skills/loginbot/SKILL.md "$SKILL" text; fi
+else mkdir -p "$(dirname "$SKILL")"; render skills/login-handoff/SKILL.md "$SKILL" text; fi
 
 cat <<EOF
 

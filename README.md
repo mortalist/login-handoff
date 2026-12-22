@@ -49,7 +49,7 @@ Use it for your own accounts only, and check that the site's terms allow automat
 
 ## Setup
 
-1. **Install.** `./install.sh` creates the venv, builds the helper, and writes the launchd plists and the `/loginbot` skill. It starts nothing and keeps existing files. Then download the model once (about 4.6 GB):
+1. **Install.** `./install.sh` creates the venv, builds the helper, and writes the launchd plists and the `/login-handoff` skill. It starts nothing and keeps existing files. Then download the model once (about 4.6 GB):
    ```bash
    .venv/bin/hf download mlx-community/Qwen3-8B-4bit
    ```
@@ -68,7 +68,7 @@ Use it for your own accounts only, and check that the site's terms allow automat
 
 ## Usage
 
-- In Claude Code: `/loginbot <url>`, `/loginbot consent <url>`, `/loginbot start|stop|status`
+- In Claude Code: `/login-handoff <url>`, `/login-handoff consent <url>`, `/login-handoff start|stop|status`
 - From a shell: `python3 request.py [--consent] <url>`. Exit codes: 0 ok, 2 denied, 3 manual step needed, 1 failed.
 - On Telegram: `/login <url>`, `/consent <url>`
 
