@@ -1,0 +1,11 @@
+{
+  "telegram_chat_id": 123456789,
+  "telegram_secret_input": true,
+  "auto_allow": true,
+  "llm_base_url": "http://127.0.0.1:8090/v1",
+  "llm_model": "mlx-community/Qwen3-8B-4bit",
+  "llm_manage": true,
+  "llm_idle_sec": 600,
+  "hf_home": null,
+  "cdp_ws": null
+}

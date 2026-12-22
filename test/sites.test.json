@@ -1,0 +1,3 @@
+{
+  "http://127.0.0.1:8765": {"account": "tester@example.test", "alias": "test account", "test_password": "fixture-pw-1234"}
+}

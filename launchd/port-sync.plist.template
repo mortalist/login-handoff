@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>io.github.login-handoff.port-sync</string>
+  <key>ProgramArguments</key><array><string>@HOME@/.login-handoff/bin/devtools-port-sync</string></array>
+  <key>WatchPaths</key><array>
+    <string>@HOME@/Library/Application Support/Google/Chrome/DevToolsActivePort</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>ThrottleInterval</key><integer>2</integer>
+</dict></plist>

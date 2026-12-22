@@ -1,0 +1,3 @@
+{
+  "https://www.example.com": {"keychain_server": "www.example.com", "account": "me@example.com", "alias": "example personal"}
+}
