@@ -87,7 +87,6 @@ The tab must already be open in Chrome.
 - "ok" means the page left the login form. It is not proof that the login worked.
 - OTP detection goes by field names, so a coupon or postal *code* field can trigger it.
 - Sign-up is recognised only when both password fields are on the same page.
-- The Claude Code skill and the wall-detection hint are in Korean for now. Telegram messages are in English.
 - `request.py` gives up after 15 minutes, but the daemon finishes the request it is working on.
 
 ## 한국어 요약

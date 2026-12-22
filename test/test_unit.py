@@ -1,5 +1,8 @@
 """python -m unittest discover test   (no network, no browser, no Keychain)"""
 import asyncio
+import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -232,11 +235,30 @@ class TelegramChat(unittest.IsolatedAsyncioTestCase):
 
 
 class Language(unittest.TestCase):
-    def test_bot_text_is_english(self):
-        """Korean belongs only in page matching (locate.py, fill.py), not in what the user reads."""
-        for name in ("approval.py", "daemon.py"):
+    def test_bot_and_skill_text_is_english(self):
+        """Korean belongs only in page matching (locate.py, fill.py), not in what people or Claude read."""
+        for name in ("approval.py", "daemon.py", "skills/loginbot/SKILL.md"):
             src = (Path(daemon.__file__).parent / name).read_text(encoding="utf-8")
             self.assertNotRegex(src, "[가-힣]", name)
+
+
+class WallHook(unittest.TestCase):
+    def run_hook(self, text, url="https://example.com/login"):
+        with tempfile.TemporaryDirectory() as home:
+            out = subprocess.run([sys.executable, str(Path(daemon.__file__).parent / "hooks/wall_detect.py")],
+                                 input=json.dumps({"session_id": "t", "tool_input": {"url": url}, "tool_response": text}),
+                                 env={**os.environ, "LH_HOME": home}, capture_output=True, text=True).stdout
+        return json.loads(out)["hookSpecificOutput"]["additionalContext"] if out else ""
+
+    def test_korean_and_english_walls_give_an_english_hint(self):
+        for text, what in (("아이디 비밀번호 로그인", "a login or password step"), ("Password. Sign in", "a login or password step"),
+                           ("[필수] 이용약관 동의", "consent checkboxes")):
+            hint = self.run_hook(text)
+            self.assertIn(what, hint)
+            self.assertNotRegex(hint, "[가-힣]")
+
+    def test_ordinary_page_gives_no_hint(self):
+        self.assertEqual(self.run_hook("Weather today: sunny"), "")
 
 
 class Report(unittest.IsolatedAsyncioTestCase):
