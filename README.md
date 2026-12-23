@@ -57,15 +57,30 @@ Run `./install.sh` in a terminal. It writes the files, then walks you through th
 
 1. **Telegram.** Create a bot with [@BotFather](https://t.me/BotFather) and paste its token (hidden, stored in Keychain). Then send the bot the one-time code shown in the terminal, so that only your chat can approve requests.
 2. **Local model.** Say yes to the download (about 4.6 GB).
-3. **Chrome.** Turn on remote debugging at `chrome://inspect/#remote-debugging`, and give **only** `~/.login-handoff/bin/devtools-port-sync` Full Disk Access (System Settings → Privacy & Security). It is a small C program that copies Chrome's debugging address, so Python doesn't need that permission. The installer checks both and tells you what is missing.
+3. **Chrome.** Turn on remote debugging at `chrome://inspect/#remote-debugging`, and give the helper Full Disk Access (see [macOS permissions](#macos-permissions)). The installer checks both and tells you what is missing.
 
 If you stop halfway, run it again; it skips what is done. Started without a terminal (for example by an agent), it only writes the files.
+
+### macOS permissions
+
+macOS does not let the installer grant these. Add them yourself in **System Settings → Privacy & Security**:
+
+| Permission | Give it to | Needed for |
+|---|---|---|
+| Full Disk Access | `~/.login-handoff/bin/devtools-port-sync` **only** | Required. This small C program copies Chrome's debugging address, so Python doesn't need the permission. |
+| Accessibility, Screen Recording | The Python that runs the daemon | Only with Mano-P, which looks at the screen and clicks. |
+
+- To add the helper, click **+**, press Cmd+Shift+G in the file dialog and paste the path.
+- The Mano-P permissions apply to every script run by that Python. With Homebrew it is the `Python.app` inside the Python version's folder, so you may have to add it again after `brew upgrade`.
+- If the daemon cannot attach to Chrome, check Full Disk Access first. If Mano-P runs but its clicks do nothing, check Accessibility.
+
+### Updating and extras
 
 **Updating:** `git pull && ./install.sh`. This also updates the skill. If you edited the installed skill file, your version is saved in `~/.login-handoff/` first. Your config, sites and the built helper are kept.
 
 **Optional**
 - *Wall-detection hook:* add the JSON that `install.sh` prints to `~/.claude/settings.json`.
-- *Mano-P:* the Python that runs the daemon needs Accessibility permission. This applies to every script run by that Python.
+- *Mano-P:* install `mano-cua` and grant the two permissions [above](#macos-permissions).
 - *Keychain:* add the site to `~/.login-handoff/sites.json` (see `sites.example.json`), then:
   ```bash
   security add-internet-password -s www.example.com -a me@example.com -w
@@ -103,6 +118,7 @@ Claude in Chrome이 로그인이나 약관 동의에서 막히면, Claude는 요
 - 비밀번호는 Chrome 자동완성 → Keychain → Telegram 답장 순서로 찾습니다. OTP와 CAPTCHA는 사용자에게 넘깁니다.
 - **Telegram을 신뢰한다는 전제**로 만든 도구입니다. 답장은 읽자마자 지우지만 Telegram 서버를 거칩니다. 원하지 않으면 `telegram_secret_input`을 `false`로 두세요.
 - 모델의 컨텍스트에 비밀값이 들어가지 않게 하고 사람의 승인을 거치게 하는 도구이며, OS 수준의 격리는 아닙니다.
+- 설치할 때 macOS **시스템 설정 → 개인정보 보호 및 보안**에서 권한을 직접 허용해야 합니다. `~/.login-handoff/bin/devtools-port-sync`에는 전체 디스크 접근 권한이 필수이고, Mano-P를 쓴다면 데몬을 실행하는 Python에 손쉬운 사용과 화면 기록 권한도 필요합니다.
 - Mano-P가 있으면 Chrome의 "원격 디버깅 허용" 창을 자동으로 누르고 Telegram으로 알립니다.
 - 본인 계정에만 쓰고, 사이트 약관을 확인하세요.
 
