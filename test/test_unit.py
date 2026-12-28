@@ -371,6 +371,10 @@ class WallHook(unittest.TestCase):
         article = "Always use a strong password manager. " + ("x " * 600) + "Users often forget their login date."
         self.assertEqual(self.run_hook(article), "")
 
+    def test_password_field_counts_however_far_the_login_word_is(self):
+        page = 'heading "로그인"\n' + ("x " * 600) + 'textbox "비밀번호" type="password"'
+        self.assertIn("a login or password step", self.run_hook(page))
+
     def test_hook_quotes_req_and_rejects_userinfo_url(self):
         import shlex
         req_path = Path(daemon.__file__).parent / "request.py"

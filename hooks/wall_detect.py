@@ -18,6 +18,7 @@ STATE = HOME / "hook-state.json"
 REQ = Path(__file__).resolve().parents[1] / "request.py"
 
 PW = re.compile(r'type=["\']?password|password|비밀번호|패스워드', re.I)
+PW_FIELD = re.compile(r'type=["\']?password', re.I)  # a real input, not just the word in an article
 LOGIN = re.compile(r'로그인|log\s?-?in|sign\s?-?in', re.I)
 REQUIRED = re.compile(r'필수|required', re.I)
 AGREE = re.compile(r'동의|agree|consent', re.I)
@@ -67,7 +68,7 @@ def main():
     pw_hits = list(islice(PW.finditer(text), 50))
     login_hits = list(islice(LOGIN.finditer(text), 50)) if pw_hits else []
     kind = None
-    if any(abs(p.start() - l.start()) <= 600 for p in pw_hits for l in login_hits):
+    if login_hits and PW_FIELD.search(text) or any(abs(p.start() - l.start()) <= 600 for p in pw_hits for l in login_hits):
         kind = "login"
     elif (REQUIRED.search(text) and AGREE.search(text) and TERMS.search(text)) or \
             (len(re.findall(r'\bcheckbox\b', text)) >= 2 and AGREE.search(text)):
