@@ -6,10 +6,11 @@ from locate import VIS_JS
 
 OTP_JS = r"""() => {
   const vis = __VIS__;
-  const notOtp = /postal|zip|promo|coupon|referral|invite|discount|search|query|우편|쿠폰|할인|추천|검색/i;
-  const isOtp = /\botp\b|one.?time|verif|2fa|mfa|totp|인증|코드|\bcode\b/i;
+  const notOtp = /postal|zip|promo|coupon|referral|invite|discount|search|query|verify.?pass|우편|쿠폰|할인|추천|검색/i;
+  // No word boundaries: otp_code, otpCode, smsCode and passcode must match too.
+  const isOtp = /otp|one.?time|verif|2fa|mfa|인증|코드|code/i;
   return [...document.querySelectorAll('input')].some(i => {
-    if (!['text', 'tel', 'number', ''].includes(i.type) || !vis(i)) return false;
+    if (!['text', 'tel', 'number', 'password', ''].includes(i.type) || !vis(i)) return false;
     if (i.autocomplete === 'one-time-code') return true;
     const text = `${i.name} ${i.id} ${i.placeholder} ${i.getAttribute('aria-label')||''}`;
     return !notOtp.test(text) && isOtp.test(text);
