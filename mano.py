@@ -9,6 +9,7 @@ import re
 import shutil
 import signal
 import subprocess
+import threading
 import time
 
 # launchd's PATH has no /opt/homebrew/bin
@@ -55,23 +56,31 @@ def mano_lock(wait=0):
         f.close()
 
 
-def _click(task):
+def _click(task, stop=None):
     """Blocking: lock-screen check + shared lock + Mano-P on Chrome. True if Mano-P finished cleanly."""
-    if screen_locked():
+    if (stop and stop.is_set()) or screen_locked():
         return False
     try:
         with mano_lock(wait=30):
+            if stop and stop.is_set():
+                return False
             subprocess.run(["osascript", "-e", 'tell application "Google Chrome" to activate'], capture_output=True, timeout=10)
             time.sleep(1)
+            if stop and stop.is_set():
+                return False
             # caffeinate -d: no display sleep/screensaver (=> no auto-lock) while the run lasts
             p = subprocess.Popen(["/usr/bin/caffeinate", "-dis", MANO, "run", "--local", "--minimize", "--max-steps", "5", task],
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-            try:
-                return p.wait(timeout=600) == 0
-            except subprocess.TimeoutExpired:
-                os.killpg(p.pid, signal.SIGTERM)
-                p.wait()
-                return False
+            deadline = time.monotonic() + 600
+            while True:
+                if (stop and stop.is_set()) or time.monotonic() >= deadline:
+                    os.killpg(p.pid, signal.SIGTERM)
+                    p.wait()
+                    return False
+                try:
+                    return p.wait(timeout=0.2) == 0
+                except subprocess.TimeoutExpired:
+                    continue
     except Busy:
         return False
 
@@ -85,10 +94,10 @@ async def click_field(page, field):
     return await asyncio.to_thread(_click, task)
 
 
-async def click_chrome_allow():
+async def click_chrome_allow(stop=None):
     """Click [허용/Allow] once on Chrome's remote-debugging consent dialog. Called right after the
     daemon itself started a CDP connection. Returns True if Mano-P finished."""
     task = ("Google Chrome is showing a dialog titled 'Allow remote debugging?'. "
             "Click its Allow (허용) button once, then finish. "
             "Do not click Cancel, Settings or anything else.")
-    return await asyncio.to_thread(_click, task)
+    return await asyncio.to_thread(_click, task, stop)
