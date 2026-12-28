@@ -23,6 +23,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -102,11 +103,16 @@ class LLM:
         self.proc = subprocess.Popen(
             [self.server, "--model", self.model, "--host", "127.0.0.1", "--port", str(port)],
             env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        for _ in range(120):
-            await asyncio.sleep(1)
-            if await self._healthy():
-                self.last = time.time()
-                return
+        try:
+            for _ in range(120):
+                await asyncio.sleep(1)
+                if await self._healthy():
+                    self.last = time.time()
+                    return
+        except BaseException:
+            self.stop()
+            raise
+        self.stop()
         raise RuntimeError("LLM server did not start")
 
     async def _healthy(self):
@@ -119,6 +125,12 @@ class LLM:
     def stop(self):
         if self.proc and self.proc.poll() is None:
             self.proc.terminate()
+            try:
+                self.proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+        self.proc = None
 
     async def reaper(self):
         while True:
@@ -171,7 +183,16 @@ class Flow:
         if self.site and self.d.args.test_browser and "test_password" in self.site:
             return self.site["test_password"]  # fixture for the localhost test pages only
         if self.site:
-            return fill.keychain_password(self.site["keychain_server"], self.site["account"])
+            try:
+                return fill.keychain_password(self.site["keychain_server"], self.site["account"])
+            except RuntimeError:
+                log(origin=self.origin, step="keychain", status="missing")
+                if not self.d.cfg.get("telegram_secret_input", True):
+                    await self.d.approver.send("🔑 Stopped: saved Keychain password not found, and typing it on Telegram is turned off.")
+                    return None
+                return await self.d.approver.ask_text(
+                    f"🔑 {self.origin}\nSaved Keychain password was not found. Reply with your password.",
+                    label=f"password for {urlsplit(self.origin).netloc}")
         if not self.d.cfg.get("telegram_secret_input", True):
             await self.d.approver.send("🔑 Stopped: no saved password, and typing it on Telegram is turned off.")
             return None
@@ -209,7 +230,10 @@ class Daemon:
         if args.test_browser and not args.telegram:
             self.approver = AutoApproveLocalhost()
         else:
-            self.approver = Telegram(self.cfg["telegram_chat_id"], self.on_telegram_login)
+            chat_id = self.cfg.get("telegram_chat_id")
+            if not chat_id or chat_id == 123456789:
+                raise RuntimeError("telegram_chat_id not configured in ~/.login-handoff/config.json; run ./install.sh")
+            self.approver = Telegram(chat_id, self.on_telegram_login)
 
     async def on_telegram_login(self, kind, url):
         if not is_web_url(url):
@@ -257,37 +281,49 @@ class Daemon:
             self.failed_ws = None
             return ctx
 
+    async def _notify(self, text):
+        """Best-effort Telegram notice: never fail an active Chrome attach."""
+        try:
+            await self.approver.send(text)
+        except Exception as e:
+            log(step="notify", status="failed", detail=type(e).__name__)
+
     async def _finish_attach(self, conn):
         done, _ = await asyncio.wait({conn}, timeout=4)
         if not done:  # waiting on Chrome's allow dialog
             await self._press_allow(conn)
         browser = await conn
         if not browser.contexts:
+            await browser.close()
             raise RuntimeError("Chrome has no browser context")
         self.browser, self.ctx = browser, browser.contexts[0]
         log(step="attach", status="ok")
-        await self.approver.send("✅ Connected to Chrome. Ready for login requests.")
+        await self._notify("✅ Connected to Chrome. Ready for login requests.")
         return self.ctx
 
     async def _press_allow(self, conn):
         """Mano-P presses Allow on Chrome's dialog without asking: the dialog comes from our
         own connection attempt. The user is only told about it. Needs mano-cua and "auto_allow"."""
         if not (self.cfg.get("auto_allow", True) and mano.available()):
-            await self.approver.send("🔌 Chrome is asking to allow remote debugging. Please press Allow within 4 minutes.")
+            await self._notify("🔌 Chrome is asking to allow remote debugging. Please press Allow within 4 minutes.")
             return
         if mano.screen_locked():
-            await self.approver.send("🔒 The Mac is locked, so Mano-P can't press Allow in Chrome. "
-                                     "Please unlock it and press Allow within 4 minutes.")
+            await self._notify("🔒 The Mac is locked, so Mano-P can't press Allow in Chrome. "
+                               "Please unlock it and press Allow within 4 minutes.")
             return
-        await self.approver.send("🖱 Chrome is asking to allow remote debugging. Mano-P is pressing Allow…")
+        await self._notify("🖱 Chrome is asking to allow remote debugging. Mano-P is pressing Allow…")
         for _ in range(2):
-            click = asyncio.create_task(mano.click_chrome_allow())
+            stop = threading.Event()
+            click = asyncio.create_task(mano.click_chrome_allow(stop))
             click.add_done_callback(lambda t: t.cancelled() or t.exception())  # keep errors quiet
-            await asyncio.wait({conn, click}, return_when=asyncio.FIRST_COMPLETED)
-            done, _ = await asyncio.wait({conn}, timeout=5)
-            if done:
-                return
-        await self.approver.send("⚠️ Mano-P couldn't press Allow. Please press it in Chrome within 4 minutes.")
+            try:
+                await asyncio.wait({conn, click}, return_when=asyncio.FIRST_COMPLETED)
+                done, _ = await asyncio.wait({conn}, timeout=5)
+                if done:
+                    return
+            finally:
+                stop.set()
+        await self._notify("⚠️ Mano-P couldn't press Allow. Please press it in Chrome within 4 minutes.")
 
     async def keepalive(self):
         """Connect at startup and re-check every 5 minutes, so the allow dialog shows up while the
@@ -331,6 +367,9 @@ class Daemon:
             p = await ctx.new_page()
             await p.goto(url)
             return p, None
+        same_path = [p for p in cands if fill._path(p.url) == fill._path(url)]
+        if same_path:
+            return same_path[-1], None
         if cands:
             return cands[-1], None  # most recently opened tab of that site
         return None, {"status": "failed", "step": "attach", "detail": "no tab with that origin"}
@@ -397,6 +436,9 @@ class Daemon:
             uidx, pidx = plan.get("username_idx"), plan.get("password_idx")
             if pidx is None:  # two-step login: id first
                 acct = None if await fill.is_filled(page, uidx) else await flow.account()
+                await flow.check_origin(page)
+                if not await page.evaluate('(i) => !!document.querySelector(`[data-lh-idx="${i}"]`)', plan["next_idx"]):
+                    continue
                 await fill.do_username_step(page, plan, acct)
                 continue
             # 1) Chrome autofill: just press the login button
@@ -410,11 +452,16 @@ class Daemon:
                 continue  # page reloaded; locate again and use the next source
             # 2) Keychain / 3) Telegram input
             acct = None
-            if uidx is not None and not await fill.is_filled(page, uidx):
+            if uidx is not None and (autofill_tried or not await fill.is_filled(page, uidx)):
                 acct = await flow.account()
             s = await flow.secret()
-            await flow.check_origin(page)  # the Telegram wait can be long; re-check before typing
             try:
+                await flow.check_origin(page)  # the Telegram wait can be long; re-check before typing
+                if not await page.evaluate('(i) => !!document.querySelector(`[data-lh-idx="${i}"]`)', pidx):
+                    plan, by = await self._locate(page)
+                    if plan.get("password_idx") is None:
+                        continue
+                    await flow.check_origin(page)
                 signup_url = await fill.do_password_step(page, plan, acct, s)
             finally:
                 s = None
@@ -441,8 +488,9 @@ class Daemon:
             lines += [f"Agree-to-all option: {plan['labels'][plan['all']]}"]
         lines += [f"Button pressed at the end: {plan['labels'][plan['submit']]}" if plan["submit"] is not None
                   else "Button pressed at the end: none (checkboxes only)"]
-        choice = await self.approver.ask("\n".join(lines), options=[
-            ("Required only", "required"), ("Agree to all", "all"), ("Deny", False)])
+        can_required = bool(plan["required"]) or (plan.get("all_is_checkbox") and bool(plan["optional"]))
+        options = ([("Required only", "required")] if can_required else []) + [("Agree to all", "all"), ("Deny", False)]
+        choice = await self.approver.ask("\n".join(lines), options=options)
         if not choice:
             return {"status": "denied", "step": "approval", "detail": "user denied or timeout"}
         if origin_of(page.url) != origin:  # the tab moved while we waited for the answer
@@ -453,18 +501,24 @@ class Daemon:
             targets = plan["required"] + plan["optional"]
         else:
             targets = plan["required"] or ([plan["all"]] if plan["all"] is not None else [])
+        untick = plan["optional"] if choice == "required" else []
+        for i in dict.fromkeys(targets + untick):
+            if not await page.evaluate('(idx) => !!document.querySelector(`[data-lh-idx="${idx}"]`)', i):
+                return {"status": "failed", "step": "verify(consent)", "detail": "page changed while waiting for approval"}
         for i in targets:
             if not await fill.el(page, i).evaluate(CHECKED_JS):
                 await fill.el(page, i).evaluate("e => e.click()")  # works for visually-hidden inputs too
-        if choice == "required":  # 'all'-only pages may also tick optional boxes; untick them
-            for i in plan["optional"]:
+        if untick:  # 'all'-only pages may also tick optional boxes; untick them
+            if not plan["required"]:
+                await asyncio.sleep(0.15)  # let async frameworks propagate agree-to-all state
+            for i in untick:
                 if await fill.el(page, i).evaluate(CHECKED_JS):
                     await fill.el(page, i).evaluate("e => e.click()")
         before = page.url
         if plan["submit"] is not None:
             await fill.el(page, plan["submit"]).click()
             await fill.settle(page)
-            still = await page.evaluate("() => [...document.querySelectorAll('input[type=checkbox]')].length")
+            still = await page.evaluate(locate.CONSENT_PRESENT_JS)
             if page.url == before and still:
                 return {"status": "failed", "step": "verify(consent)", "detail": "page did not advance"}
         return {"status": "ok", "step": "verify(consent)", "detail": f"agreed: {choice}"}
@@ -508,18 +562,22 @@ class Daemon:
     # ---------- servers ----------
     async def on_socket(self, reader, writer):
         try:
-            req = json.loads(await asyncio.wait_for(reader.readline(), 10))
-            if req.get("kind") not in ("login", "consent") or not is_web_url(req.get("tab_url")):
-                res = {"status": "failed", "step": "request", "detail": "bad request"}
-            else:
-                res = await self.handle(req["tab_url"], source=req.get("source", "claude"), kind=req["kind"])
-        except Exception as e:
-            res = {"status": "failed", "step": "daemon", "detail": type(e).__name__}
-        try:
-            writer.write((json.dumps(res) + "\n").encode())
-            await writer.drain()
-        except ConnectionError:
-            pass  # caller gone, or just a liveness probe
+            try:
+                raw = await asyncio.wait_for(reader.readline(), 10)
+                if not raw:  # liveness probe connected and closed without sending a request
+                    return
+                req = json.loads(raw)
+                if req.get("kind") not in ("login", "consent") or not is_web_url(req.get("tab_url")):
+                    res = {"status": "failed", "step": "request", "detail": "bad request"}
+                else:
+                    res = await self.handle(req["tab_url"], source=req.get("source", "claude"), kind=req["kind"])
+            except Exception as e:
+                res = {"status": "failed", "step": "daemon", "detail": type(e).__name__}
+            try:
+                writer.write((json.dumps(res) + "\n").encode())
+                await writer.drain()
+            except ConnectionError:
+                pass  # caller gone, or just a liveness probe
         finally:
             writer.close()
 
@@ -546,6 +604,12 @@ class Daemon:
         except asyncio.CancelledError:
             pass
         finally:
+            server.close()
+            await server.wait_closed()
+            close = getattr(self.approver, "close", None)
+            if close:
+                await close()
+            await self.pw.stop()
             self.llm.stop()
             self.sock.unlink(missing_ok=True)
 
