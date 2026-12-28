@@ -33,6 +33,34 @@ class Locate(unittest.TestCase):
         with self.assertRaises(ValueError):
             locate.validate({"password_idx": 0}, [el(0)])
 
+    def test_fast_path_handles_multiple_text_inputs(self):
+        els = [el(0, name="uid", label="아이디"), el(1, type="password"),
+               el(2, name="captcha_text", placeholder="Security text"),
+               el(3, "button", "submit", text="로그인")]
+        self.assertEqual(locate.plan_fast(els), {"password_idx": 1, "username_idx": 0, "submit_idx": 3})
+        ambiguous = [el(0, name="a", label="First"), el(1, name="b", label="Second"),
+                     el(2, type="password"), el(3, "button", "submit", text="로그인")]
+        self.assertIsNone(locate.plan_fast(ambiguous))
+
+    def test_fast_path_formless_login_requires_explicit_submit(self):
+        formless = [el(0, form=-1, name="email", label="Email"), el(1, form=-1, type="password"),
+                    el(2, "button", "submit", form=-1, text="검색"),
+                    el(3, "button", "button", form=-1, text="Sign in")]
+        self.assertEqual(locate.plan_fast(formless), {"password_idx": 1, "username_idx": 0, "submit_idx": 3})
+        no_named_submit = [el(0, form=-1, name="email", label="Email"), el(1, form=-1, type="password"),
+                           el(2, "button", "submit", form=-1, text="검색")]
+        self.assertIsNone(locate.plan_fast(no_named_submit))
+
+    def test_ask_llm_handles_extra_braces(self):
+        reply = 'Note: ignoring {foo} field. {"username_idx": 0, "password_idx": 1, "submit_idx": 2, "next_idx": null} trailing {bar}'
+        resp = mock.Mock(raise_for_status=mock.Mock(), json=mock.Mock(return_value={"choices": [{"message": {"content": reply}}]}))
+        client = mock.AsyncMock()
+        client.__aenter__.return_value = client
+        client.post.return_value = resp
+        with mock.patch.object(locate.httpx, "AsyncClient", return_value=client):
+            plan = asyncio.run(locate.ask_llm([], "http://127.0.0.1:8090/v1", "m"))
+        self.assertEqual(plan, {"username_idx": 0, "password_idx": 1, "submit_idx": 2, "next_idx": None})
+
 
 class Consent(unittest.TestCase):
     box = staticmethod(lambda i, label: el(i, type="checkbox", label=label, checked=False))

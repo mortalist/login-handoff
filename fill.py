@@ -2,12 +2,34 @@
 import asyncio
 import subprocess
 
-OTP_JS = r"""() => [...document.querySelectorAll('input')].some(i =>
-  i.offsetParent && (i.autocomplete === 'one-time-code' ||
-  /otp|one.?time|verif|2fa|인증|코드|code/i.test(`${i.name} ${i.id} ${i.placeholder} ${i.getAttribute('aria-label')||''}`)))"""
-CAPTCHA_JS = r"""() => [...document.querySelectorAll('iframe')].some(f =>
-  /recaptcha|hcaptcha|turnstile|captcha/i.test(f.src || ''))"""
-PW_COUNT_JS = r"""() => [...document.querySelectorAll('input[type=password]')].filter(i => i.offsetParent).length"""
+from locate import VIS_JS
+
+OTP_JS = r"""() => {
+  const vis = __VIS__;
+  const notOtp = /postal|zip|promo|coupon|referral|invite|discount|search|query|우편|쿠폰|할인|추천|검색/i;
+  const isOtp = /\botp\b|one.?time|verif|2fa|mfa|totp|인증|코드|\bcode\b/i;
+  return [...document.querySelectorAll('input')].some(i => {
+    if (!['text', 'tel', 'number', ''].includes(i.type) || !vis(i)) return false;
+    if (i.autocomplete === 'one-time-code') return true;
+    const text = `${i.name} ${i.id} ${i.placeholder} ${i.getAttribute('aria-label')||''}`;
+    return !notOtp.test(text) && isOtp.test(text);
+  });
+}""".replace("__VIS__", VIS_JS)
+CAPTCHA_JS = r"""() => {
+  const shown = el => {
+    const r = el.getBoundingClientRect();
+    if (r.width < 40 || r.height < 40 || r.bottom <= 0 || r.right <= 0) return false;
+    for (let p = el; p; p = p.parentElement) {
+      const s = getComputedStyle(p);
+      if (s.visibility === 'hidden' || s.display === 'none' || parseFloat(s.opacity) === 0) return false;
+    }
+    return true;
+  };
+  return [...document.querySelectorAll('iframe')].some(f =>
+    /recaptcha|hcaptcha|turnstile|captcha/i.test(f.src || '') &&
+    !/[?&]size=invisible\b/i.test(f.src || '') && shown(f));
+}"""
+PW_COUNT_JS = r"""() => [...document.querySelectorAll('input[type=password]')].filter(__VIS__).length""".replace("__VIS__", VIS_JS)
 
 
 def keychain_password(server, account):
@@ -60,25 +82,28 @@ async def submit(page, plan):
     await settle(page)
 
 
-# Sign-up forms: a password field plus its "confirm password" twin. Only when the form has exactly two
-# visible password inputs and just the second is labelled as a confirmation (so "current / new
-# password" forms never match). Returns [password, twin] or null; reads no values.
-SIGNUP_PAIR_JS = r"""form => {
-  const pws = [...form.querySelectorAll('input[type=password]')].filter(i => i.offsetParent);
+# Sign-up forms: a password field plus its "confirm password" twin. Only when the root (form, or
+# formless page inputs) has exactly two visible password inputs and just the second is labelled as a
+# confirmation (so "current / new password" forms never match). Returns [password, twin] or null; reads no values.
+SIGNUP_PAIR_JS = r"""root => {
+  const vis = __VIS__;
+  const pws = [...root.querySelectorAll('input[type=password]')].filter(i => (root !== document || !i.form) && vis(i));
+  const byText = i => (i.getAttribute('aria-labelledby') || '').split(/\s+/)
+    .map(id => id && document.getElementById(id)?.innerText || '');
   const isConfirm = i => /확인|다시|재입력|confirm|repeat|re-?enter|re-?type|again/i.test(
-    [i.name, i.id, i.placeholder, i.getAttribute('aria-label'), ...[...(i.labels || [])].map(l => l.innerText)].join(' '));
+    [i.name, i.id, i.placeholder, i.getAttribute('aria-label'), ...byText(i), ...[...(i.labels || [])].map(l => l.innerText)].join(' '));
   return pws.length === 2 && !isConfirm(pws[0]) && isConfirm(pws[1]) ? pws : null;
-}"""
+}""".replace("__VIS__", VIS_JS)
 # Tags the twin of the located field and returns whether there is one.
 CONFIRM_JS = f"""el => {{
   document.querySelectorAll('[data-lh-confirm]').forEach(e => e.removeAttribute('data-lh-confirm'));
-  const pair = el.form && ({SIGNUP_PAIR_JS})(el.form);
+  const pair = ({SIGNUP_PAIR_JS})(el.form || document);
   if (!pair || !pair.includes(el)) return false;
   pair.find(i => i !== el).setAttribute('data-lh-confirm', '1');
   return true;
 }}"""
 # Page-wide and read-only: only picks the title of the approval message.
-SIGNUP_JS = f"() => [...document.forms].some(f => ({SIGNUP_PAIR_JS})(f))"
+SIGNUP_JS = f"() => [...document.forms, document].some(r => ({SIGNUP_PAIR_JS})(r))"
 
 
 async def is_signup(page):
@@ -125,8 +150,8 @@ async def verify(page, signup_url=None):
                 return "manual_needed", "otp"
             passwords = await page.evaluate(PW_COUNT_JS)
             if passwords:
-                # Sites that send a new member to the login page.
-                if signup_url and _path(page.url) != _path(signup_url) and passwords == 1:
+                # Sites that send a new member to the login page (including query-switched SPA routes).
+                if signup_url and page.url.split("#")[0].rstrip("/") != signup_url.split("#")[0].rstrip("/") and passwords == 1:
                     return "ok", "sign-up submitted, now on login page (login needed)"
                 return "failed", "still on login page (wrong password or extra step)"
             return "ok", "logged in"
