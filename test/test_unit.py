@@ -302,6 +302,33 @@ class TelegramChat(unittest.IsolatedAsyncioTestCase):
         self.t.on_command.assert_not_called()
         self.assertEqual(self.calls, [])
 
+    async def test_command_with_bot_mention_is_tracked_and_run(self):
+        gate = asyncio.Event()
+
+        async def slow_cmd(kind, url):
+            await gate.wait()
+
+        self.t.on_command = mock.AsyncMock(side_effect=slow_cmd)
+        self.msg("/login@my_bot https://example.com")
+        self.assertEqual(len(self.t.background), 1)
+        gate.set()
+        await self.settle()
+        self.t.on_command.assert_awaited_once_with("login", "https://example.com")
+
+    async def test_stale_command_is_ignored_but_stale_text_is_deleted(self):
+        old_ts = int(self.t.started_at) - 120
+        self.t._handle({"message": {"chat": {"id": 1}, "message_id": 1001, "date": old_ts, "text": "/login https://example.com"}})
+        self.t._handle({"message": {"chat": {"id": 1}, "message_id": 1002, "date": old_ts, "text": "old-secret"}})
+        await self.settle()
+        self.t.on_command.assert_not_called()
+        self.assertEqual(self.deleted(), [1002])
+
+    async def test_ask_timeout_removes_inline_buttons(self):
+        res = await self.t.ask("Approve?", timeout=0.01)
+        await self.settle()
+        self.assertFalse(res)
+        self.assertIn("editMessageReplyMarkup", [m for m, _ in self.calls])
+
 
 class Language(unittest.TestCase):
     def test_bot_and_skill_text_is_english(self):

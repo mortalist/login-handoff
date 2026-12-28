@@ -8,6 +8,7 @@ import asyncio
 import secrets
 import subprocess
 import sys
+import time
 
 import httpx
 
@@ -29,8 +30,12 @@ class Telegram:
         self.offset = 0
         self.waiting_text = None  # Future[(message_id, text)] while ask_text() waits
         self.question_id = 0  # only messages after this one can answer it
+        self.started_at = time.time()
         self.http = httpx.AsyncClient(timeout=20)
         self.background = set()
+
+    async def close(self):
+        await self.http.aclose()
 
     def _spawn(self, coro):
         """Run a best-effort chat update without holding up the login or the polling loop."""
@@ -115,11 +120,12 @@ class Telegram:
         fut = asyncio.get_running_loop().create_future()
         self.pending[nonce] = (fut, len(options))
         try:
-            await self.send(text, [{"text": lbl, "callback_data": f"{i}:{nonce}"} for i, (lbl, _) in enumerate(options)])
+            mid = await self.send(text, [{"text": lbl, "callback_data": f"{i}:{nonce}"} for i, (lbl, _) in enumerate(options)])
             await asyncio.wait({fut}, timeout=timeout)
         finally:
             self.pending.pop(nonce, None)
         if not fut.done():
+            self._spawn(self._api("editMessageReplyMarkup", chat_id=self.chat_id, message_id=mid))
             await self.send("⏱ Timed out. The request was denied.")
             return False
         idx, q = fut.result()
@@ -188,9 +194,12 @@ class Telegram:
             if not text.startswith("/"):
                 self._spawn(self._drop_unexpected(mid))
                 return
+            if m.get("date") is not None and m["date"] < self.started_at - 30:
+                return  # skip stale commands sent while the daemon was down
             parts = text.split()
-            if len(parts) == 2 and parts[0] in ("/login", "/consent"):
-                asyncio.create_task(self.on_command(parts[0][1:], parts[1]))
+            cmd = parts[0].split("@", 1)[0]
+            if len(parts) == 2 and cmd in ("/login", "/consent"):
+                self._spawn(self.on_command(cmd[1:], parts[1]))
 
 
 class AutoApproveLocalhost:
