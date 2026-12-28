@@ -79,6 +79,44 @@ class Consent(unittest.TestCase):
             self.assertIsNone(p["all"])
             self.assertIsNone(p["submit"])
 
+    def test_validate_consent_deduplicates_and_rejects_text_input_all(self):
+        els = [self.box(0, "전체 동의"), self.box(1, "[필수] 약관"), self.box(2, "[선택] 마케팅"),
+               el(3, "input", "text", placeholder="Search all"), el(4, "button", "submit", text="동의하고 계속")]
+        p = locate.validate_consent(
+            {"all_idx": 0, "required_idx": [0, 1, 1], "optional_idx": [1, 2, 2], "submit_idx": 4}, els)
+        self.assertEqual((p["all"], p["all_is_checkbox"], p["required"], p["optional"], p["submit"]),
+                         (0, True, [1], [2], 4))
+        with self.assertRaises(ValueError):
+            locate.validate_consent({"all_idx": 3, "required_idx": [], "optional_idx": []}, els)
+
+
+class ConsentFlow(unittest.IsolatedAsyncioTestCase):
+    async def run_consent(self, plan, choice="all", dom_present=True):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(daemon, "LOG", Path(tmp, "log.txt")):
+            d = daemon.Daemon(mock.Mock(test_browser=True, telegram=False, no_mano=False))
+            d.llm.up = mock.AsyncMock()
+            d.approver = mock.Mock(send=mock.AsyncMock(), ask=mock.AsyncMock(return_value=choice))
+            page = mock.Mock(url="https://example.com/consent", evaluate=mock.AsyncMock(return_value=dom_present))
+            d._page_for = mock.AsyncMock(return_value=(page, None))
+            with mock.patch.object(daemon.locate, "locate_consent", mock.AsyncMock(return_value=plan)):
+                res = await d._run_consent("https://example.com/consent", "https://example.com", "claude")
+            options = d.approver.ask.call_args.kwargs["options"]
+        return res, options
+
+    async def test_omits_required_only_when_only_all_is_available(self):
+        for all_is_checkbox, optional in ((False, [1]), (True, [])):
+            plan = {"required": [], "optional": optional, "all": 0, "all_is_checkbox": all_is_checkbox,
+                    "submit": None, "labels": {0: "Agree to all", 1: "Marketing"}}
+            _, options = await self.run_consent(plan, choice=False)
+            self.assertEqual([v for _, v in options], ["all", False])
+
+    async def test_fails_when_consent_dom_changed_while_waiting(self):
+        plan = {"required": [0], "optional": [], "all": None, "all_is_checkbox": False,
+                "submit": None, "labels": {0: "[Required] Terms"}}
+        res, options = await self.run_consent(plan, choice="required", dom_present=False)
+        self.assertEqual([v for _, v in options], ["required", "all", False])
+        self.assertEqual((res["status"], res["detail"]), ("failed", "page changed while waiting for approval"))
+
 
 class Urls(unittest.TestCase):
     def test_userinfo_rejected(self):

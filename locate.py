@@ -101,22 +101,42 @@ async def locate_consent(page, base_url, model):
     return validate_consent(await ask_llm(elements, base_url, model, prompt=CONSENT_PROMPT), elements)
 
 
+CONSENT_PRESENT_JS = r"""() => {
+  const vis = __VIS__;
+  const byVis = el => (el.getAttribute('aria-labelledby') || '').split(/\s+/).some(id => { const l = id && document.getElementById(id); return l && vis(l); });
+  const lblVis = el => { const l = el.closest('label') || (el.id && document.querySelector(`label[for="${CSS.escape(el.id)}"]`)); return !!((l && vis(l)) || byVis(el)); };
+  return [...document.querySelectorAll('input[type=checkbox], [role=checkbox]')].some(el => vis(el) || (el.type === 'checkbox' && lblVis(el)));
+}""".replace("__VIS__", VIS_JS)
+
+
+def _is_int(x):
+    return isinstance(x, int) and not isinstance(x, bool)
+
+
+def _is_clickable(e):
+    return _is_checkbox(e) or not (e["tag"] == "input" and e["type"] not in ("submit", "button", "image"))
+
+
 def validate_consent(plan, elements):
     """Code-side checks: page text can steer the LLM, so only consent-looking elements are clickable.
     Every accepted element gets a label, which the user sees on Telegram before anything is clicked."""
     by = {e["idx"]: e for e in elements}
-    out = {"required": [], "optional": [], "all": None, "submit": None, "labels": {}}
+    out = {"required": [], "optional": [], "all": None, "all_is_checkbox": False, "submit": None, "labels": {}}
+    seen = set()
+    a = plan.get("all_idx")
+    if _is_int(a) and a in by and _is_clickable(by[a]) and ALLISH.search(_name(by[a])) and not DANGER.search(_name(by[a])):
+        out["all"] = a
+        out["all_is_checkbox"] = _is_checkbox(by[a])
+        out["labels"][a] = _name(by[a])
+        seen.add(a)
     for key, dst in (("required_idx", "required"), ("optional_idx", "optional")):
         for i in plan.get(key) or []:
-            if isinstance(i, int) and i in by and _is_checkbox(by[i]):
+            if _is_int(i) and i in by and i not in seen and _is_checkbox(by[i]):
                 out[dst].append(i)
                 out["labels"][i] = _name(by[i])
-    a = plan.get("all_idx")
-    if isinstance(a, int) and a in by and ALLISH.search(_name(by[a])) and not DANGER.search(_name(by[a])):
-        out["all"] = a
-        out["labels"][a] = _name(by[a])
+                seen.add(i)
     sb = plan.get("submit_idx")
-    if (isinstance(sb, int) and sb in by and not _is_checkbox(by[sb])
+    if (_is_int(sb) and sb in by and sb not in seen and not _is_checkbox(by[sb]) and _is_clickable(by[sb])
             and CONTINUEISH.search(_name(by[sb])) and not DANGER.search(_name(by[sb]))):
         out["submit"] = sb
         out["labels"][sb] = _name(by[sb])
