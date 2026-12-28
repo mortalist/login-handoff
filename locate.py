@@ -8,22 +8,32 @@ import re
 
 import httpx
 
+# Shared visibility check (reused in fill.py so detection and verification agree).
+VIS_JS = r"""(el => {
+  const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+  return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none' && parseFloat(s.opacity) > 0;
+})"""
+
 # Tags every candidate with data-lh-idx and returns metadata. No .value is read.
 EXTRACT_JS = r"""
 () => {
   // Drop tags from an earlier pass, or a stale [data-lh-idx="3"] would match two elements.
   document.querySelectorAll('[data-lh-idx]').forEach(e => e.removeAttribute('data-lh-idx'));
-  const vis = el => {
-    const r = el.getBoundingClientRect(), s = getComputedStyle(el);
-    return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
-  };
+  const vis = __VIS__;
+  const labelledBy = el => (el.getAttribute('aria-labelledby') || '').split(/\s+/)
+    .map(id => id && document.getElementById(id)).filter(Boolean);
   const labelOf = el => {
+    const by = labelledBy(el).map(l => l.innerText).join(' ').trim();
+    if (by) return by;
     if (el.id) { const l = document.querySelector(`label[for="${CSS.escape(el.id)}"]`); if (l) return l.innerText; }
     const p = el.closest('label'); return p ? p.innerText : '';
   };
   const cut = s => (s || '').replace(/\s+/g, ' ').trim().slice(0, 60);
   // Custom-styled checkboxes often hide the real <input>; keep them if their label is visible.
-  const lblVisible = el => { const l = el.closest('label') || (el.id && document.querySelector(`label[for="${CSS.escape(el.id)}"]`)); return l && vis(l); };
+  const lblVisible = el => {
+    const l = el.closest('label') || (el.id && document.querySelector(`label[for="${CSS.escape(el.id)}"]`));
+    return (l && vis(l)) || labelledBy(el).some(vis);
+  };
   const els = [...document.querySelectorAll(
     'input:not([type=hidden]), button, [role=button], [role=checkbox], a[role=button], input[type=submit], ' +
     'a[href^="#"], a[href^="javascript"], a[onclick]')]
@@ -45,7 +55,7 @@ EXTRACT_JS = r"""
     };
   });
 }
-"""
+""".replace("__VIS__", VIS_JS)
 
 PROMPT = """You are given the interactive elements of a web page as JSON.
 Identify the login form elements. Reply with ONLY a JSON object:
@@ -131,10 +141,15 @@ async def ask_llm(elements, base_url, model, timeout=180, prompt=PROMPT):
         r.raise_for_status()
         text = r.json()["choices"][0]["message"]["content"]
     text = re.sub(r"<think>.*?</think>", "", text, flags=re.S)
-    m = re.search(r"\{.*\}", text, re.S)
-    if not m:
-        raise ValueError("LLM returned no JSON")
-    return json.loads(m.group(0))
+    dec = json.JSONDecoder()
+    for m in re.finditer(r"\{", text):
+        try:
+            obj, _ = dec.raw_decode(text, m.start())
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            return obj
+    raise ValueError("LLM returned no JSON")
 
 
 def validate(plan, elements):
@@ -181,11 +196,13 @@ def _blob(e):
 
 
 def _pick_button(elements, form, pattern):
-    """The single clickable in `form` whose text matches `pattern` (or the single type=submit)."""
+    """The single clickable in `form` whose text matches `pattern` (or the single type=submit inside a <form>)."""
     btns = [e for e in elements if e["form"] == form and not (e["tag"] == "input" and e["type"] not in ("submit", "button", "image"))]
     named = [e for e in btns if pattern.search(e["text"] or e["aria"] or "")]
     if len(named) == 1:
         return named[0]["idx"]
+    if form == -1:  # outside <form>, unrelated buttons (e.g. nav search) default to type=submit
+        return None
     subs = [e for e in btns if e["type"] == "submit"]
     return subs[0]["idx"] if len(subs) == 1 else None
 
@@ -194,16 +211,25 @@ def plan_fast(elements):
     """Rule-based locator for ordinary forms; None means 'ask the LLM'. Same output as validate()."""
     pws = [e for e in elements if e["tag"] == "input" and e["type"] == "password"]
     texts = [e for e in elements if e["tag"] == "input" and e["type"] in TEXTLIKE and not SEARCH.search(_blob(e))]
+    is_user = lambda e: bool(USERISH.search(_blob(e)) or e["autocomplete"] in ("username", "email"))
     if len(pws) == 1:
         pw = pws[0]
         same = [e for e in texts if e["form"] == pw["form"]]
-        user = same[-1] if len(same) == 1 or (same and USERISH.search(_blob(same[-1]))) else None
-        sub = _pick_button(elements, pw["form"], SUBMITISH) if pw["form"] != -1 else None
+        if not same:
+            user = None
+        elif len(same) == 1 and (pw["form"] != -1 or is_user(same[0])):
+            user = same[0]
+        else:
+            users = [e for e in same if is_user(e)]
+            if len(users) != 1:
+                return None
+            user = users[0]
+        sub = _pick_button(elements, pw["form"], SUBMITISH)
         if sub is None:
             return None
         return validate({"password_idx": pw["idx"], "username_idx": user and user["idx"], "submit_idx": sub}, elements)
     if not pws:
-        users = [e for e in texts if USERISH.search(_blob(e)) or e["autocomplete"] in ("username", "email")]
+        users = [e for e in texts if is_user(e)]
         if len(users) == 1 and users[0]["form"] != -1:
             nxt = _pick_button(elements, users[0]["form"], NEXTISH)
             if nxt is not None:
