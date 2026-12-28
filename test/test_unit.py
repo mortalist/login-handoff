@@ -385,6 +385,83 @@ class ManoClick(unittest.TestCase):
     def test_locked_screen_runs_nothing(self):
         self.assertEqual(self.click(0, locked=True), (False, ""))
 
+    def test_stop_event_terminates_running_process(self):
+        import threading
+        import time
+        with tempfile.TemporaryDirectory() as tmp:
+            stub = Path(tmp, "mano-cua")
+            stub.write_text("#!/bin/sh\nsleep 30\n")
+            stub.chmod(0o755)
+            stop = threading.Event()
+            timer = threading.Timer(0.15, stop.set)
+            timer.start()
+            t0 = time.monotonic()
+            try:
+                with mock.patch.multiple(mano, MANO=str(stub), LOCK=f"{tmp}/lock", screen_locked=lambda: False), \
+                        mock.patch.object(mano.subprocess, "run"), mock.patch.object(mano.time, "sleep"):
+                    res = mano._click("click it", stop=stop)
+            finally:
+                timer.cancel()
+            self.assertFalse(res)
+            self.assertLess(time.monotonic() - t0, 5)
+
+
+class LoginAndAttach(unittest.IsolatedAsyncioTestCase):
+    async def test_failed_autofill_overwrites_username_on_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(daemon, "LOG", Path(tmp, "log.txt")):
+            d = daemon.Daemon(mock.Mock(test_browser=True, telegram=False, no_mano=False))
+            d.approver = mock.Mock(send=mock.AsyncMock(), ask=mock.AsyncMock(return_value=True),
+                                   ask_text=mock.AsyncMock(side_effect=["correct-id", "pw"]))
+            page = mock.Mock(url="https://example.com/login", evaluate=mock.AsyncMock(return_value=True))
+            d._page_for = mock.AsyncMock(return_value=(page, None))
+            d._locate = mock.AsyncMock(return_value=({"username_idx": 0, "password_idx": 1}, "rules"))
+            pw_step = mock.AsyncMock(return_value=None)
+            with mock.patch.multiple(daemon.fill, is_signup=mock.AsyncMock(return_value=False),
+                                     is_autofilled=mock.AsyncMock(return_value=True),
+                                     is_filled=mock.AsyncMock(return_value=True),
+                                     submit=mock.AsyncMock(),
+                                     verify=mock.AsyncMock(side_effect=[("failed", "still on login"), ("ok", "logged in")]),
+                                     do_password_step=pw_step):
+                res = await d._run("https://example.com/login", "https://example.com", "claude")
+            self.assertEqual(res["status"], "ok")
+            self.assertEqual(pw_step.call_args.args[2], "correct-id")
+
+    async def test_missing_keychain_falls_back_to_telegram_when_enabled(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(daemon, "LOG", Path(tmp, "log.txt")):
+            d = daemon.Daemon(mock.Mock(test_browser=True, telegram=False, no_mano=False))
+            d.args.test_browser = False
+            d.sites = {"https://example.com": {"keychain_server": "example.com", "account": "me"}}
+            d.cfg = {"telegram_secret_input": True}
+            d.approver = mock.Mock(send=mock.AsyncMock(), ask_text=mock.AsyncMock(return_value="typed-pw"))
+            flow = daemon.Flow(d, "https://example.com")
+            with mock.patch.object(daemon.fill, "keychain_password", side_effect=RuntimeError("missing")):
+                self.assertEqual(await flow.secret(), "typed-pw")
+            d.cfg = {"telegram_secret_input": False}
+            d.approver.ask_text.reset_mock()
+            with mock.patch.object(daemon.fill, "keychain_password", side_effect=RuntimeError("missing")):
+                with self.assertRaises(daemon.Stopped):
+                    await flow.secret()
+            d.approver.ask_text.assert_not_called()
+            d.approver.send.assert_called_once()
+
+    async def test_finish_attach_survives_telegram_send_failure(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(daemon, "LOG", Path(tmp, "log.txt")):
+            d = daemon.Daemon(mock.Mock(test_browser=True, telegram=False, no_mano=False))
+            d.approver.send = mock.AsyncMock(side_effect=RuntimeError("telegram down"))
+            browser = mock.Mock(contexts=[mock.Mock()])
+            conn = asyncio.create_task(asyncio.sleep(0, result=browser))
+            ctx = await d._finish_attach(conn)
+            self.assertIs(ctx, browser.contexts[0])
+            self.assertIs(d.browser, browser)
+
+    async def test_empty_socket_probe_closes_without_error_json(self):
+        d = daemon.Daemon(mock.Mock(test_browser=True, telegram=False, no_mano=False))
+        reader = mock.Mock(readline=mock.AsyncMock(return_value=b""))
+        writer = mock.Mock(write=mock.Mock(), drain=mock.AsyncMock(), close=mock.Mock())
+        await d.on_socket(reader, writer)
+        writer.write.assert_not_called()
+        writer.close.assert_called_once()
+
 
 class Installer(unittest.TestCase):
     def setUp(self):
