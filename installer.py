@@ -48,11 +48,18 @@ def render(template, esc=lambda s: s):
 
 def build_helper():
     """Rebuilding changes the ad-hoc signature and drops its Full Disk Access, so build only once."""
+    src = REPO / "port-sync/devtools-port-sync.c"
+    digest = hashlib.sha256(src.read_bytes()).hexdigest()
+    mark = BIN.with_suffix(".sha256")
     if BIN.exists():
+        if mark.exists() and mark.read_text().strip() != digest:
+            print("Note: devtools-port-sync.c has changed since the helper was built. "
+                  f"To rebuild (you will need to re-grant Full Disk Access): rm {BIN} && ./install.sh")
         return
     BIN.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["cc", "-O2", "-Wall", "-o", BIN, REPO / "port-sync/devtools-port-sync.c"], check=True)
+    subprocess.run(["cc", "-O2", "-Wall", "-o", BIN, src], check=True)
     subprocess.run(["codesign", "-s", "-", "-f", BIN], check=True, capture_output=True)
+    mark.write_text(digest)
 
 
 def write_plist(label, template):
@@ -197,8 +204,11 @@ def setup_chat_id(token, bot):
 
 def setup_model():
     cfg = json.loads(CONFIG.read_text())
-    hf = PY.parent / "hf"
-    if not cfg.get("llm_manage", True) or not (PY.parent / "mlx_lm.server").exists() or not hf.exists():
+    hf = next((p for p in (PY.parent / "hf", PY.parent / "huggingface-cli") if p.exists()), None)
+    if not cfg.get("llm_manage", True) or not (PY.parent / "mlx_lm.server").exists():
+        return
+    if not hf:
+        print("Warning: huggingface CLI (hf / huggingface-cli) not found; skipping automatic model download.")
         return
     model = cfg.get("llm_model", "mlx-community/Qwen3-8B-4bit")
     env = dict(os.environ)
@@ -217,9 +227,13 @@ def setup_model():
 def port_sync_problem():
     """None when Chrome's debugging address can be read, else what to do about it."""
     launchctl("kickstart", f"gui/{os.getuid()}/{PORT_SYNC}")
-    time.sleep(1)
-    code = next((ln.split("=")[1].strip() for ln in launchctl("print", f"gui/{os.getuid()}/{PORT_SYNC}").stdout.splitlines()
-                 if "last exit code" in ln), "")
+    code = ""
+    for _ in range(6):
+        time.sleep(0.5)
+        out = launchctl("print", f"gui/{os.getuid()}/{PORT_SYNC}").stdout
+        code = next((ln.split("=", 1)[1].strip() for ln in out.splitlines() if "last exit code" in ln), "")
+        if "state = running" not in out and "(never exited)" not in code:
+            break
     if code.startswith("0"):
         return None
     if code.startswith("1"):

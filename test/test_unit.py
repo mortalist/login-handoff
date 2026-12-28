@@ -356,6 +356,72 @@ class WallHook(unittest.TestCase):
     def test_ordinary_page_gives_no_hint(self):
         self.assertEqual(self.run_hook("Weather today: sunny"), "")
 
+    def test_distant_password_and_login_words_give_no_hint(self):
+        article = "Always use a strong password manager. " + ("x " * 600) + "Users often forget their login date."
+        self.assertEqual(self.run_hook(article), "")
+
+    def test_hook_quotes_req_and_rejects_userinfo_url(self):
+        import shlex
+        req_path = Path(daemon.__file__).parent / "request.py"
+        with tempfile.TemporaryDirectory() as home:
+            s = daemon.socket.socket(daemon.socket.AF_UNIX)
+            sock_path = Path(home, "sock")
+            s.bind(str(sock_path))
+            s.listen(1)
+            try:
+                out = subprocess.run([sys.executable, str(Path(daemon.__file__).parent / "hooks/wall_detect.py")],
+                                     input=json.dumps({"session_id": "t", "tool_input": {"url": "https://a.com@evil.com/"},
+                                                       "tool_response": "Password. Sign in"}),
+                                     env={**os.environ, "LH_HOME": home}, capture_output=True, text=True).stdout
+            finally:
+                s.close()
+        hint = json.loads(out)["hookSpecificOutput"]["additionalContext"]
+        self.assertIn(f"python3 {shlex.quote(str(req_path))} <URL of the current tab>", hint)
+        self.assertNotIn("evil.com", hint)
+
+
+class PortSyncHelper(unittest.TestCase):
+    def test_builds_cleanly_and_handles_valid_missing_malformed_and_symlink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp, "devtools-port-sync")
+            src = Path(daemon.__file__).parent / "port-sync/devtools-port-sync.c"
+            cc = subprocess.run(["cc", "-O2", "-Wall", "-o", str(binary), str(src)], capture_output=True, text=True)
+            self.assertEqual(cc.returncode, 0, cc.stderr)
+            self.assertEqual(cc.stderr, "")
+
+            home = Path(tmp, "home")
+            active = home / "Library/Application Support/Google/Chrome/DevToolsActivePort"
+            state = home / ".login-handoff"
+            cdp_ws = state / "cdp_ws"
+            active.parent.mkdir(parents=True)
+            env = {"HOME": str(home)}
+
+            # Valid DevToolsActivePort -> writes ws URL with 0600 mode
+            active.write_text("9222\n/devtools/browser/abc-123\n")
+            r = subprocess.run([str(binary)], env=env)
+            self.assertEqual(r.returncode, 0)
+            self.assertEqual(cdp_ws.read_text(), "ws://127.0.0.1:9222/devtools/browser/abc-123\n")
+            self.assertEqual(cdp_ws.stat().st_mode & 0o777, 0o600)
+
+            # Malformed file -> exit 1 and drops stale cdp_ws
+            active.write_text("notaport\n/devtools/browser/abc-123\n")
+            self.assertEqual(subprocess.run([str(binary)], env=env).returncode, 1)
+            self.assertFalse(cdp_ws.exists())
+
+            # Missing file -> exit 1 and drops stale cdp_ws
+            cdp_ws.write_text("stale\n")
+            active.unlink()
+            self.assertEqual(subprocess.run([str(binary)], env=env).returncode, 1)
+            self.assertFalse(cdp_ws.exists())
+
+            # Symlink at cdp_ws.tmp -> refused (non-zero) and target untouched
+            target = Path(tmp, "target.txt")
+            target.write_text("keep")
+            (state / "cdp_ws.tmp").symlink_to(target)
+            active.write_text("9222\n/devtools/browser/abc-123\n")
+            self.assertNotEqual(subprocess.run([str(binary)], env=env).returncode, 0)
+            self.assertEqual(target.read_text(), "keep")
+
 
 class StopsBeforeTyping(unittest.IsolatedAsyncioTestCase):
     """A refusal or a missing answer ends the request as "denied" and nothing reaches the page."""
@@ -551,6 +617,32 @@ class Installer(unittest.TestCase):
             api.reset_mock()
             installer.setup_chat_id("T", "bot")  # already set: must not poll again
             api.assert_not_called()
+
+    def test_port_sync_problem_waits_past_never_exited(self):
+        outputs = [
+            "state = running\nlast exit code = (never exited)\n",
+            "state = not running\nlast exit code = 0\n",
+        ]
+        results = [mock.Mock(stdout="")] + [mock.Mock(stdout=o) for o in outputs]
+        with mock.patch.object(installer, "launchctl", side_effect=results), \
+                mock.patch.object(installer.time, "sleep"):
+            self.assertIsNone(installer.port_sync_problem())
+
+
+class HelperBuild(unittest.TestCase):
+    def test_build_helper_warns_on_source_change_without_rebuilding(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_path = Path(tmp, "bin/helper")
+            bin_path.parent.mkdir(parents=True)
+            bin_path.write_bytes(b"existing-binary")
+            bin_path.with_suffix(".sha256").write_text("old-hash")
+            with mock.patch.object(installer, "BIN", bin_path), \
+                    mock.patch.object(installer.subprocess, "run") as run, \
+                    mock.patch("builtins.print") as out:
+                installer.build_helper()
+            run.assert_not_called()
+            self.assertEqual(bin_path.read_bytes(), b"existing-binary")
+            self.assertIn("devtools-port-sync.c has changed", " ".join(str(a) for c in out.call_args_list for a in c.args))
 
 
 class Report(unittest.IsolatedAsyncioTestCase):
