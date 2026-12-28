@@ -3,6 +3,7 @@ import asyncio
 import json
 import os
 import plistlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -13,6 +14,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import approval  # noqa: E402
 import daemon  # noqa: E402
+import fill  # noqa: E402
 import installer  # noqa: E402
 import locate  # noqa: E402
 import mano  # noqa: E402
@@ -60,6 +62,15 @@ class Locate(unittest.TestCase):
         with mock.patch.object(locate.httpx, "AsyncClient", return_value=client):
             plan = asyncio.run(locate.ask_llm([], "http://127.0.0.1:8090/v1", "m"))
         self.assertEqual(plan, {"username_idx": 0, "password_idx": 1, "submit_idx": 2, "next_idx": None})
+
+
+class Otp(unittest.TestCase):
+    def test_compound_field_names_count_as_otp_but_coupon_and_postal_codes_do_not(self):
+        not_otp, is_otp = (re.compile(re.search(rf"const {n} = /(.+)/i;", fill.OTP_JS)[1], re.I) for n in ("notOtp", "isOtp"))
+        for name, want in (("otp", True), ("otp_code", True), ("otpCode", True), ("auth_code", True), ("smsCode", True),
+                           ("passcode", True), ("login_otp", True), ("인증번호", True), ("postal_code", False),
+                           ("coupon_code", False), ("verify_password", False), ("password", False), ("uid", False)):
+            self.assertEqual(bool(is_otp.search(name) and not not_otp.search(name)), want, name)
 
 
 class Consent(unittest.TestCase):
