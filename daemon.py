@@ -441,8 +441,9 @@ class Daemon:
             lines += [f"Agree-to-all option: {plan['labels'][plan['all']]}"]
         lines += [f"Button pressed at the end: {plan['labels'][plan['submit']]}" if plan["submit"] is not None
                   else "Button pressed at the end: none (checkboxes only)"]
-        choice = await self.approver.ask("\n".join(lines), options=[
-            ("Required only", "required"), ("Agree to all", "all"), ("Deny", False)])
+        can_required = bool(plan["required"]) or (plan.get("all_is_checkbox") and bool(plan["optional"]))
+        options = ([("Required only", "required")] if can_required else []) + [("Agree to all", "all"), ("Deny", False)]
+        choice = await self.approver.ask("\n".join(lines), options=options)
         if not choice:
             return {"status": "denied", "step": "approval", "detail": "user denied or timeout"}
         if origin_of(page.url) != origin:  # the tab moved while we waited for the answer
@@ -453,18 +454,24 @@ class Daemon:
             targets = plan["required"] + plan["optional"]
         else:
             targets = plan["required"] or ([plan["all"]] if plan["all"] is not None else [])
+        untick = plan["optional"] if choice == "required" else []
+        for i in dict.fromkeys(targets + untick):
+            if not await page.evaluate('(idx) => !!document.querySelector(`[data-lh-idx="${idx}"]`)', i):
+                return {"status": "failed", "step": "verify(consent)", "detail": "page changed while waiting for approval"}
         for i in targets:
             if not await fill.el(page, i).evaluate(CHECKED_JS):
                 await fill.el(page, i).evaluate("e => e.click()")  # works for visually-hidden inputs too
-        if choice == "required":  # 'all'-only pages may also tick optional boxes; untick them
-            for i in plan["optional"]:
+        if untick:  # 'all'-only pages may also tick optional boxes; untick them
+            if not plan["required"]:
+                await asyncio.sleep(0.15)  # let async frameworks propagate agree-to-all state
+            for i in untick:
                 if await fill.el(page, i).evaluate(CHECKED_JS):
                     await fill.el(page, i).evaluate("e => e.click()")
         before = page.url
         if plan["submit"] is not None:
             await fill.el(page, plan["submit"]).click()
             await fill.settle(page)
-            still = await page.evaluate("() => [...document.querySelectorAll('input[type=checkbox]')].length")
+            still = await page.evaluate(locate.CONSENT_PRESENT_JS)
             if page.url == before and still:
                 return {"status": "failed", "step": "verify(consent)", "detail": "page did not advance"}
         return {"status": "ok", "step": "verify(consent)", "detail": f"agreed: {choice}"}
