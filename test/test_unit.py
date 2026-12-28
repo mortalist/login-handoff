@@ -3,6 +3,7 @@ import asyncio
 import json
 import os
 import plistlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -13,6 +14,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import approval  # noqa: E402
 import daemon  # noqa: E402
+import fill  # noqa: E402
 import installer  # noqa: E402
 import locate  # noqa: E402
 import mano  # noqa: E402
@@ -33,6 +35,43 @@ class Locate(unittest.TestCase):
         with self.assertRaises(ValueError):
             locate.validate({"password_idx": 0}, [el(0)])
 
+    def test_fast_path_handles_multiple_text_inputs(self):
+        els = [el(0, name="uid", label="아이디"), el(1, type="password"),
+               el(2, name="captcha_text", placeholder="Security text"),
+               el(3, "button", "submit", text="로그인")]
+        self.assertEqual(locate.plan_fast(els), {"password_idx": 1, "username_idx": 0, "submit_idx": 3})
+        ambiguous = [el(0, name="a", label="First"), el(1, name="b", label="Second"),
+                     el(2, type="password"), el(3, "button", "submit", text="로그인")]
+        self.assertIsNone(locate.plan_fast(ambiguous))
+
+    def test_fast_path_formless_login_requires_explicit_submit(self):
+        formless = [el(0, form=-1, name="email", label="Email"), el(1, form=-1, type="password"),
+                    el(2, "button", "submit", form=-1, text="검색"),
+                    el(3, "button", "button", form=-1, text="Sign in")]
+        self.assertEqual(locate.plan_fast(formless), {"password_idx": 1, "username_idx": 0, "submit_idx": 3})
+        no_named_submit = [el(0, form=-1, name="email", label="Email"), el(1, form=-1, type="password"),
+                           el(2, "button", "submit", form=-1, text="검색")]
+        self.assertIsNone(locate.plan_fast(no_named_submit))
+
+    def test_ask_llm_handles_extra_braces(self):
+        reply = 'Note: ignoring {foo} field. {"username_idx": 0, "password_idx": 1, "submit_idx": 2, "next_idx": null} trailing {bar}'
+        resp = mock.Mock(raise_for_status=mock.Mock(), json=mock.Mock(return_value={"choices": [{"message": {"content": reply}}]}))
+        client = mock.AsyncMock()
+        client.__aenter__.return_value = client
+        client.post.return_value = resp
+        with mock.patch.object(locate.httpx, "AsyncClient", return_value=client):
+            plan = asyncio.run(locate.ask_llm([], "http://127.0.0.1:8090/v1", "m"))
+        self.assertEqual(plan, {"username_idx": 0, "password_idx": 1, "submit_idx": 2, "next_idx": None})
+
+
+class Otp(unittest.TestCase):
+    def test_compound_field_names_count_as_otp_but_coupon_and_postal_codes_do_not(self):
+        not_otp, is_otp = (re.compile(re.search(rf"const {n} = /(.+)/i;", fill.OTP_JS)[1], re.I) for n in ("notOtp", "isOtp"))
+        for name, want in (("otp", True), ("otp_code", True), ("otpCode", True), ("auth_code", True), ("smsCode", True),
+                           ("passcode", True), ("login_otp", True), ("인증번호", True), ("postal_code", False),
+                           ("coupon_code", False), ("verify_password", False), ("password", False), ("uid", False)):
+            self.assertEqual(bool(is_otp.search(name) and not not_otp.search(name)), want, name)
+
 
 class Consent(unittest.TestCase):
     box = staticmethod(lambda i, label: el(i, type="checkbox", label=label, checked=False))
@@ -50,6 +89,44 @@ class Consent(unittest.TestCase):
             p = locate.validate_consent({"required_idx": [0], "all_idx": bad, "submit_idx": bad}, els)
             self.assertIsNone(p["all"])
             self.assertIsNone(p["submit"])
+
+    def test_validate_consent_deduplicates_and_rejects_text_input_all(self):
+        els = [self.box(0, "전체 동의"), self.box(1, "[필수] 약관"), self.box(2, "[선택] 마케팅"),
+               el(3, "input", "text", placeholder="Search all"), el(4, "button", "submit", text="동의하고 계속")]
+        p = locate.validate_consent(
+            {"all_idx": 0, "required_idx": [0, 1, 1], "optional_idx": [1, 2, 2], "submit_idx": 4}, els)
+        self.assertEqual((p["all"], p["all_is_checkbox"], p["required"], p["optional"], p["submit"]),
+                         (0, True, [1], [2], 4))
+        with self.assertRaises(ValueError):
+            locate.validate_consent({"all_idx": 3, "required_idx": [], "optional_idx": []}, els)
+
+
+class ConsentFlow(unittest.IsolatedAsyncioTestCase):
+    async def run_consent(self, plan, choice="all", dom_present=True):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(daemon, "LOG", Path(tmp, "log.txt")):
+            d = daemon.Daemon(mock.Mock(test_browser=True, telegram=False, no_mano=False))
+            d.llm.up = mock.AsyncMock()
+            d.approver = mock.Mock(send=mock.AsyncMock(), ask=mock.AsyncMock(return_value=choice))
+            page = mock.Mock(url="https://example.com/consent", evaluate=mock.AsyncMock(return_value=dom_present))
+            d._page_for = mock.AsyncMock(return_value=(page, None))
+            with mock.patch.object(daemon.locate, "locate_consent", mock.AsyncMock(return_value=plan)):
+                res = await d._run_consent("https://example.com/consent", "https://example.com", "claude")
+            options = d.approver.ask.call_args.kwargs["options"]
+        return res, options
+
+    async def test_omits_required_only_when_only_all_is_available(self):
+        for all_is_checkbox, optional in ((False, [1]), (True, [])):
+            plan = {"required": [], "optional": optional, "all": 0, "all_is_checkbox": all_is_checkbox,
+                    "submit": None, "labels": {0: "Agree to all", 1: "Marketing"}}
+            _, options = await self.run_consent(plan, choice=False)
+            self.assertEqual([v for _, v in options], ["all", False])
+
+    async def test_fails_when_consent_dom_changed_while_waiting(self):
+        plan = {"required": [0], "optional": [], "all": None, "all_is_checkbox": False,
+                "submit": None, "labels": {0: "[Required] Terms"}}
+        res, options = await self.run_consent(plan, choice="required", dom_present=False)
+        self.assertEqual([v for _, v in options], ["required", "all", False])
+        self.assertEqual((res["status"], res["detail"]), ("failed", "page changed while waiting for approval"))
 
 
 class Urls(unittest.TestCase):
@@ -236,6 +313,33 @@ class TelegramChat(unittest.IsolatedAsyncioTestCase):
         self.t.on_command.assert_not_called()
         self.assertEqual(self.calls, [])
 
+    async def test_command_with_bot_mention_is_tracked_and_run(self):
+        gate = asyncio.Event()
+
+        async def slow_cmd(kind, url):
+            await gate.wait()
+
+        self.t.on_command = mock.AsyncMock(side_effect=slow_cmd)
+        self.msg("/login@my_bot https://example.com")
+        self.assertEqual(len(self.t.background), 1)
+        gate.set()
+        await self.settle()
+        self.t.on_command.assert_awaited_once_with("login", "https://example.com")
+
+    async def test_stale_command_is_ignored_but_stale_text_is_deleted(self):
+        old_ts = int(self.t.started_at) - 120
+        self.t._handle({"message": {"chat": {"id": 1}, "message_id": 1001, "date": old_ts, "text": "/login https://example.com"}})
+        self.t._handle({"message": {"chat": {"id": 1}, "message_id": 1002, "date": old_ts, "text": "old-secret"}})
+        await self.settle()
+        self.t.on_command.assert_not_called()
+        self.assertEqual(self.deleted(), [1002])
+
+    async def test_ask_timeout_removes_inline_buttons(self):
+        res = await self.t.ask("Approve?", timeout=0.01)
+        await self.settle()
+        self.assertFalse(res)
+        self.assertIn("editMessageReplyMarkup", [m for m, _ in self.calls])
+
 
 class Language(unittest.TestCase):
     def test_bot_and_skill_text_is_english(self):
@@ -262,6 +366,76 @@ class WallHook(unittest.TestCase):
 
     def test_ordinary_page_gives_no_hint(self):
         self.assertEqual(self.run_hook("Weather today: sunny"), "")
+
+    def test_distant_password_and_login_words_give_no_hint(self):
+        article = "Always use a strong password manager. " + ("x " * 600) + "Users often forget their login date."
+        self.assertEqual(self.run_hook(article), "")
+
+    def test_password_field_counts_however_far_the_login_word_is(self):
+        page = 'heading "로그인"\n' + ("x " * 600) + 'textbox "비밀번호" type="password"'
+        self.assertIn("a login or password step", self.run_hook(page))
+
+    def test_hook_quotes_req_and_rejects_userinfo_url(self):
+        import shlex
+        req_path = Path(daemon.__file__).parent / "request.py"
+        with tempfile.TemporaryDirectory() as home:
+            s = daemon.socket.socket(daemon.socket.AF_UNIX)
+            sock_path = Path(home, "sock")
+            s.bind(str(sock_path))
+            s.listen(1)
+            try:
+                out = subprocess.run([sys.executable, str(Path(daemon.__file__).parent / "hooks/wall_detect.py")],
+                                     input=json.dumps({"session_id": "t", "tool_input": {"url": "https://a.com@evil.com/"},
+                                                       "tool_response": "Password. Sign in"}),
+                                     env={**os.environ, "LH_HOME": home}, capture_output=True, text=True).stdout
+            finally:
+                s.close()
+        hint = json.loads(out)["hookSpecificOutput"]["additionalContext"]
+        self.assertIn(f"python3 {shlex.quote(str(req_path))} <URL of the current tab>", hint)
+        self.assertNotIn("evil.com", hint)
+
+
+class PortSyncHelper(unittest.TestCase):
+    def test_builds_cleanly_and_handles_valid_missing_malformed_and_symlink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp, "devtools-port-sync")
+            src = Path(daemon.__file__).parent / "port-sync/devtools-port-sync.c"
+            cc = subprocess.run(["cc", "-O2", "-Wall", "-o", str(binary), str(src)], capture_output=True, text=True)
+            self.assertEqual(cc.returncode, 0, cc.stderr)
+            self.assertEqual(cc.stderr, "")
+
+            home = Path(tmp, "home")
+            active = home / "Library/Application Support/Google/Chrome/DevToolsActivePort"
+            state = home / ".login-handoff"
+            cdp_ws = state / "cdp_ws"
+            active.parent.mkdir(parents=True)
+            env = {"HOME": str(home)}
+
+            # Valid DevToolsActivePort -> writes ws URL with 0600 mode
+            active.write_text("9222\n/devtools/browser/abc-123\n")
+            r = subprocess.run([str(binary)], env=env)
+            self.assertEqual(r.returncode, 0)
+            self.assertEqual(cdp_ws.read_text(), "ws://127.0.0.1:9222/devtools/browser/abc-123\n")
+            self.assertEqual(cdp_ws.stat().st_mode & 0o777, 0o600)
+
+            # Malformed file -> exit 1 and drops stale cdp_ws
+            active.write_text("notaport\n/devtools/browser/abc-123\n")
+            self.assertEqual(subprocess.run([str(binary)], env=env).returncode, 1)
+            self.assertFalse(cdp_ws.exists())
+
+            # Missing file -> exit 1 and drops stale cdp_ws
+            cdp_ws.write_text("stale\n")
+            active.unlink()
+            self.assertEqual(subprocess.run([str(binary)], env=env).returncode, 1)
+            self.assertFalse(cdp_ws.exists())
+
+            # Symlink at cdp_ws.tmp -> refused (non-zero) and target untouched
+            target = Path(tmp, "target.txt")
+            target.write_text("keep")
+            (state / "cdp_ws.tmp").symlink_to(target)
+            active.write_text("9222\n/devtools/browser/abc-123\n")
+            self.assertNotEqual(subprocess.run([str(binary)], env=env).returncode, 0)
+            self.assertEqual(target.read_text(), "keep")
 
 
 class StopsBeforeTyping(unittest.IsolatedAsyncioTestCase):
@@ -318,6 +492,83 @@ class ManoClick(unittest.TestCase):
 
     def test_locked_screen_runs_nothing(self):
         self.assertEqual(self.click(0, locked=True), (False, ""))
+
+    def test_stop_event_terminates_running_process(self):
+        import threading
+        import time
+        with tempfile.TemporaryDirectory() as tmp:
+            stub = Path(tmp, "mano-cua")
+            stub.write_text("#!/bin/sh\nsleep 30\n")
+            stub.chmod(0o755)
+            stop = threading.Event()
+            timer = threading.Timer(0.15, stop.set)
+            timer.start()
+            t0 = time.monotonic()
+            try:
+                with mock.patch.multiple(mano, MANO=str(stub), LOCK=f"{tmp}/lock", screen_locked=lambda: False), \
+                        mock.patch.object(mano.subprocess, "run"), mock.patch.object(mano.time, "sleep"):
+                    res = mano._click("click it", stop=stop)
+            finally:
+                timer.cancel()
+            self.assertFalse(res)
+            self.assertLess(time.monotonic() - t0, 5)
+
+
+class LoginAndAttach(unittest.IsolatedAsyncioTestCase):
+    async def test_failed_autofill_overwrites_username_on_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(daemon, "LOG", Path(tmp, "log.txt")):
+            d = daemon.Daemon(mock.Mock(test_browser=True, telegram=False, no_mano=False))
+            d.approver = mock.Mock(send=mock.AsyncMock(), ask=mock.AsyncMock(return_value=True),
+                                   ask_text=mock.AsyncMock(side_effect=["correct-id", "pw"]))
+            page = mock.Mock(url="https://example.com/login", evaluate=mock.AsyncMock(return_value=True))
+            d._page_for = mock.AsyncMock(return_value=(page, None))
+            d._locate = mock.AsyncMock(return_value=({"username_idx": 0, "password_idx": 1}, "rules"))
+            pw_step = mock.AsyncMock(return_value=None)
+            with mock.patch.multiple(daemon.fill, is_signup=mock.AsyncMock(return_value=False),
+                                     is_autofilled=mock.AsyncMock(return_value=True),
+                                     is_filled=mock.AsyncMock(return_value=True),
+                                     submit=mock.AsyncMock(),
+                                     verify=mock.AsyncMock(side_effect=[("failed", "still on login"), ("ok", "logged in")]),
+                                     do_password_step=pw_step):
+                res = await d._run("https://example.com/login", "https://example.com", "claude")
+            self.assertEqual(res["status"], "ok")
+            self.assertEqual(pw_step.call_args.args[2], "correct-id")
+
+    async def test_missing_keychain_falls_back_to_telegram_when_enabled(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(daemon, "LOG", Path(tmp, "log.txt")):
+            d = daemon.Daemon(mock.Mock(test_browser=True, telegram=False, no_mano=False))
+            d.args.test_browser = False
+            d.sites = {"https://example.com": {"keychain_server": "example.com", "account": "me"}}
+            d.cfg = {"telegram_secret_input": True}
+            d.approver = mock.Mock(send=mock.AsyncMock(), ask_text=mock.AsyncMock(return_value="typed-pw"))
+            flow = daemon.Flow(d, "https://example.com")
+            with mock.patch.object(daemon.fill, "keychain_password", side_effect=RuntimeError("missing")):
+                self.assertEqual(await flow.secret(), "typed-pw")
+            d.cfg = {"telegram_secret_input": False}
+            d.approver.ask_text.reset_mock()
+            with mock.patch.object(daemon.fill, "keychain_password", side_effect=RuntimeError("missing")):
+                with self.assertRaises(daemon.Stopped):
+                    await flow.secret()
+            d.approver.ask_text.assert_not_called()
+            d.approver.send.assert_called_once()
+
+    async def test_finish_attach_survives_telegram_send_failure(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(daemon, "LOG", Path(tmp, "log.txt")):
+            d = daemon.Daemon(mock.Mock(test_browser=True, telegram=False, no_mano=False))
+            d.approver.send = mock.AsyncMock(side_effect=RuntimeError("telegram down"))
+            browser = mock.Mock(contexts=[mock.Mock()])
+            conn = asyncio.create_task(asyncio.sleep(0, result=browser))
+            ctx = await d._finish_attach(conn)
+            self.assertIs(ctx, browser.contexts[0])
+            self.assertIs(d.browser, browser)
+
+    async def test_empty_socket_probe_closes_without_error_json(self):
+        d = daemon.Daemon(mock.Mock(test_browser=True, telegram=False, no_mano=False))
+        reader = mock.Mock(readline=mock.AsyncMock(return_value=b""))
+        writer = mock.Mock(write=mock.Mock(), drain=mock.AsyncMock(), close=mock.Mock())
+        await d.on_socket(reader, writer)
+        writer.write.assert_not_called()
+        writer.close.assert_called_once()
 
 
 class Installer(unittest.TestCase):
@@ -381,6 +632,32 @@ class Installer(unittest.TestCase):
             api.reset_mock()
             installer.setup_chat_id("T", "bot")  # already set: must not poll again
             api.assert_not_called()
+
+    def test_port_sync_problem_waits_past_never_exited(self):
+        outputs = [
+            "state = running\nlast exit code = (never exited)\n",
+            "state = not running\nlast exit code = 0\n",
+        ]
+        results = [mock.Mock(stdout="")] + [mock.Mock(stdout=o) for o in outputs]
+        with mock.patch.object(installer, "launchctl", side_effect=results), \
+                mock.patch.object(installer.time, "sleep"):
+            self.assertIsNone(installer.port_sync_problem())
+
+
+class HelperBuild(unittest.TestCase):
+    def test_build_helper_warns_on_source_change_without_rebuilding(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_path = Path(tmp, "bin/helper")
+            bin_path.parent.mkdir(parents=True)
+            bin_path.write_bytes(b"existing-binary")
+            bin_path.with_suffix(".sha256").write_text("old-hash")
+            with mock.patch.object(installer, "BIN", bin_path), \
+                    mock.patch.object(installer.subprocess, "run") as run, \
+                    mock.patch("builtins.print") as out:
+                installer.build_helper()
+            run.assert_not_called()
+            self.assertEqual(bin_path.read_bytes(), b"existing-binary")
+            self.assertIn("devtools-port-sync.c has changed", " ".join(str(a) for c in out.call_args_list for a in c.args))
 
 
 class Report(unittest.IsolatedAsyncioTestCase):
